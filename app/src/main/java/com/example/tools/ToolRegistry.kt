@@ -110,9 +110,11 @@ class ToolRegistry(
     fun buildOpenAiToolsJson(
         extraLegacyTools: List<JsonObject> = emptyList(),
         enabledOnly: Boolean = true,
+        allowedToolIds: Set<String>? = null,
     ): JsonArray = buildJsonArray {
         for (tool in listRegisteredTools()) {
             if (enabledOnly && (!tool.isEnabled || !tool.availability.isAvailable)) continue
+            if (allowedToolIds != null && tool.metadata.id !in allowedToolIds) continue
             add(
                 buildJsonObject {
                     put("type", "function")
@@ -135,9 +137,11 @@ class ToolRegistry(
     fun buildGeminiFunctionDeclarations(
         extraLegacyDeclarations: List<JsonObject> = emptyList(),
         enabledOnly: Boolean = true,
+        allowedToolIds: Set<String>? = null,
     ): JsonArray = buildJsonArray {
         for (tool in listRegisteredTools()) {
             if (enabledOnly && (!tool.isEnabled || !tool.availability.isAvailable)) continue
+            if (allowedToolIds != null && tool.metadata.id !in allowedToolIds) continue
             add(
                 buildJsonObject {
                     put("name", tool.metadata.id)
@@ -166,6 +170,28 @@ class ToolRegistry(
             appendLine("Unavailable/Disabled tools: ${disabled.joinToString { "${it.metadata.id}(${if (!it.isEnabled) "disabled" else it.availability.reason})" }}")
         }
         append("[/ACTIVE_LOCAL_TOOL_ECOSYSTEM]")
+    }
+
+    /**
+     * Token-saving routed catalog: lists active routed tool IDs concisely (schemas are already
+     * attached via function calling) plus dormant groups that can be unlocked via `activate_tools`.
+     */
+    fun buildCompactDiscoveryCatalogText(
+        routedToolIds: Set<String>?,
+        dormantGroupsSummary: String = "",
+    ): String = buildString {
+        appendLine("[ACTIVE_ROUTED_TOOLS]")
+        val active = listRegisteredTools().filter {
+            it.isEnabled && it.availability.isAvailable && (routedToolIds == null || it.metadata.id in routedToolIds)
+        }
+        appendLine("Attached tool schemas (${active.size}): ${active.joinToString(", ") { it.metadata.id }}")
+        active.filter { it.metadata.capabilityNotes.isNotBlank() }.forEach { tool ->
+            appendLine("- ${tool.metadata.id}: ${tool.metadata.capabilityNotes}")
+        }
+        if (dormantGroupsSummary.isNotBlank()) {
+            appendLine("On-demand dormant tool groups (call `activate_tools` if needed): $dormantGroupsSummary")
+        }
+        append("[/ACTIVE_ROUTED_TOOLS]")
     }
 
     private fun toGeminiSchema(schema: JsonObject): JsonObject = buildJsonObject {

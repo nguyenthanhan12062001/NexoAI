@@ -5,6 +5,7 @@ data class CompactionOutcome(
     val summary: String?,
     val didCompact: Boolean,
     val estimatedTokens: Int,
+    val evictedMessages: List<LlmMessage> = emptyList(),
 )
 
 object ContextManager {
@@ -21,6 +22,61 @@ object ContextManager {
             lower.contains("deepseek") || lower.contains("qwen") -> 64_000
             lower.contains("llama") || lower.contains("mistral") || lower.contains("gemma") -> 48_000
             else -> 64_000
+        }
+    }
+
+    /**
+     * Compresses huge tool observations (e.g. 30,000-char Excel/CSV dumps or long logs) before
+     * storing them in history so token usage stays bounded while preserving headers, samples, and totals.
+     */
+    fun compressToolObservation(output: String, maxChars: Int = 8_500): String {
+        val trimmed = output.trim()
+        if (trimmed.length <= maxChars) return output
+
+        val lines = trimmed.lines()
+        val mdTableIndices = lines.mapIndexedNotNull { idx, l ->
+            val t = l.trim()
+            if (t.startsWith("|") && t.endsWith("|")) idx else null
+        }
+        val csvLikeCount = lines.count { l -> l.count { it == ',' } >= 3 }
+
+        if (mdTableIndices.size >= 36) {
+            val firstIdx = mdTableIndices.first()
+            val lastIdx = mdTableIndices.last()
+            val prefix = lines.take(firstIdx).joinToString("\n").take(1_200)
+            val tableLines = lines.subList(firstIdx, lastIdx + 1)
+            val headerSlice = tableLines.take(22) // header + separator + first 20 rows
+            val tailSlice = tableLines.takeLast(6)
+            val omitted = (tableLines.size - headerSlice.size - tailSlice.size).coerceAtLeast(1)
+            val suffix = lines.drop(lastIdx + 1).joinToString("\n").take(1_000)
+
+            return buildString {
+                if (prefix.isNotBlank()) appendLine(prefix)
+                headerSlice.forEach { appendLine(it) }
+                appendLine("| ... | *(Đã nén $omitted dòng bảng để tiết kiệm token; tổng ${tableLines.size} dòng — dùng search/SQL/đọc theo vùng nếu cần thêm)* |")
+                tailSlice.forEach { appendLine(it) }
+                if (suffix.isNotBlank()) appendLine(suffix)
+            }.trim().take(maxChars + 600)
+        }
+
+        if (csvLikeCount >= 40 && lines.size >= 42) {
+            val head = lines.take(22).joinToString("\n")
+            val tail = lines.takeLast(6).joinToString("\n")
+            val omitted = (lines.size - 28).coerceAtLeast(1)
+            return buildString {
+                appendLine(head)
+                appendLine("... [Đã nén $omitted dòng dữ liệu bảng (tổng ${lines.size} dòng); dùng SQL/filter/đọc theo vùng khi cần chi tiết] ...")
+                appendLine(tail)
+            }.trim().take(maxChars + 400)
+        }
+
+        val headLen = (maxChars * 0.68).toInt().coerceAtLeast(1_200)
+        val tailLen = (maxChars * 0.25).toInt().coerceAtLeast(600)
+        val omittedChars = (trimmed.length - headLen - tailLen).coerceAtLeast(1)
+        return buildString {
+            appendLine(trimmed.take(headLen))
+            appendLine("... [Đã rút gọn $omittedChars ký tự ở giữa để tối ưu token; giữ phần đầu & phần kết] ...")
+            append(trimmed.takeLast(tailLen))
         }
     }
 
@@ -172,6 +228,46 @@ object ContextManager {
             summary = condensed,
             didCompact = true,
             estimatedTokens = estimateTokens(compactedList),
+            evictedMessages = older,
+        )
+    }
+
+    /**
+     * Builds a lean prompt for the fast LLM tier to produce a lossless structured semantic
+     * rolling summary of evicted turns (preserving constraints, exact numbers, and file paths).
+     */
+    fun buildSemanticSummaryPrompt(
+        previousSummary: String?,
+        evictedMessages: List<LlmMessage>,
+        responseLanguage: String,
+    ): List<LlmMessage> {
+        val transcript = evictedMessages.joinToString("\n") { m ->
+            val roleLabel = when (m.role) {
+                "user" -> "USER"
+                "assistant" -> "ASSISTANT"
+                "tool" -> "TOOL(${m.toolName ?: "tool"})"
+                else -> m.role.uppercase()
+            }
+            val body = m.content.replace(Regex("""\s+"""), " ").trim().take(600)
+            "$roleLabel: $body"
+        }.take(9_000)
+
+        val sys = "You are a precise conversation memory compressor. Preserve exact numbers, filenames, formatting constraints, user preferences, and open tasks. Output concise bullet points in $responseLanguage under 450 words."
+        val usr = buildString {
+            if (!previousSummary.isNullOrBlank()) {
+                appendLine("[PREVIOUS_SUMMARY]")
+                appendLine(previousSummary.take(1_800))
+                appendLine()
+            }
+            appendLine("[EVICTED_TURNS]")
+            appendLine(transcript)
+            appendLine()
+            appendLine("Merge PREVIOUS_SUMMARY and EVICTED_TURNS into 4 concise sections: 1) User Goals & Constraints, 2) Key Facts & Numbers, 3) Touched Files, 4) Decisions & Open Tasks.")
+        }.trim()
+
+        return listOf(
+            LlmMessage(role = "system", content = sys),
+            LlmMessage(role = "user", content = usr),
         )
     }
 }

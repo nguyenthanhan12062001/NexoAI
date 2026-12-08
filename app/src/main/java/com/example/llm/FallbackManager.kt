@@ -27,6 +27,8 @@ class FallbackManager(private val client: OpenAiCompatClient) {
         messages: List<LlmMessage>,
         settings: AppSettings,
         sessionId: String,
+        includeTools: Boolean = true,
+        allowedToolIds: Set<String>? = null,
     ): Flow<FailoverStreamEvent> = channelFlow {
         val candidates = buildCandidateQueue(primaryProviderId, primaryModelId, settings)
         var lastError: Throwable? = null
@@ -56,6 +58,8 @@ class FallbackManager(private val client: OpenAiCompatClient) {
                         messages = messages,
                         settings = settings,
                         sessionId = sessionId,
+                        includeOfficeCliTool = includeTools,
+                        allowedToolIds = allowedToolIds,
                     ).collect { ev ->
                         if (ev is StreamEvent.ContentDelta || ev is StreamEvent.ThinkingDelta) {
                             emittedAnyContent = true

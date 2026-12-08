@@ -126,6 +126,12 @@ class NexoApp : Application() {
         )
         appUpdater = AppUpdater(this, okHttpClient)
 
+        val subAgentEngine = com.example.agent.SubAgentEngine(
+            settingsRepository = settingsRepository,
+            fallbackManager = fallbackManager,
+            executionManager = toolExecutionManager,
+        )
+
         agentEngine = AgentEngine(
             context = this,
             chatRepository = chatRepository,
@@ -140,6 +146,7 @@ class NexoApp : Application() {
             httpClient = okHttpClient,
             toolRegistry = toolRegistry,
             toolExecutionManager = toolExecutionManager,
+            subAgentEngine = subAgentEngine,
         )
 
         BuiltinToolRegistrar.registerAll(
@@ -155,6 +162,7 @@ class NexoApp : Application() {
             automationEngine = automationEngine,
             workflowOrchestratorProvider = { workflowOrchestrator },
             onTaskPlanUpdated = { goal, tasks -> agentEngine.updateTaskPlan(goal, tasks) },
+            subAgentEngineProvider = { subAgentEngine },
         )
     }
 }

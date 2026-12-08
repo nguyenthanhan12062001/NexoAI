@@ -8,6 +8,7 @@ import com.example.data.AiStylePreset
 import com.example.data.AppSettings
 import com.example.data.ChatRepository
 import com.example.data.DocumentRagRepository
+import com.example.data.DocumentRagRepository.Companion.PromptRagIntent
 import com.example.data.MemoryRepository
 import com.example.data.SettingsRepository
 import com.example.data.SkillPluginRepository
@@ -31,6 +32,8 @@ import com.example.tools.ExecutionStatus
 import com.example.tools.ToolExecutionContext
 import com.example.tools.ToolExecutionManager
 import com.example.tools.ToolRegistry
+import com.example.tools.ToolRouteGroup
+import com.example.tools.ToolRouter
 import com.example.web.WebFetcher
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CancellationException
@@ -47,6 +50,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -138,6 +142,7 @@ class AgentEngine(
     private val httpClient: OkHttpClient,
     private val toolRegistry: ToolRegistry,
     private val toolExecutionManager: ToolExecutionManager,
+    private val subAgentEngine: SubAgentEngine? = null,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -221,12 +226,25 @@ class AgentEngine(
             for (d in docsToWarm) {
                 runCatching { documentRagRepository.ensureIndexed(d) }
             }
-            val dynamicTurnContext = buildDynamicTurnContext(
+            val attachedExtensions = attachedDocs.map { it.extension.lowercase() }.toSet()
+            val hasActivePlugins = skillPluginRepository.getEnabledPlugins().isNotEmpty()
+            val unlockedToolGroups = linkedSetOf<String>()
+            val usedToolIds = linkedSetOf<String>()
+            var routedTools = ToolRouter.route(
+                userQuery = userText,
+                attachedExtensions = attachedExtensions,
+                hasActivePlugins = hasActivePlugins,
+                unlockedGroups = unlockedToolGroups,
+                alreadyUsedToolIds = usedToolIds,
+            )
+            var dynamicTurnContext = buildDynamicTurnContext(
                 workspace = workspace,
                 workspaceDocs = workspaceDocs,
                 attachedDocs = attachedDocs,
                 userQuery = userText,
                 settings = settings,
+                routedToolIds = routedTools.routedToolIds,
+                dormantGroupsSummary = routedTools.dormantGroupsSummary,
             )
             val visionAttachments = withContext(Dispatchers.IO) {
                 extractVisionAttachments(attachedDocs)
@@ -278,10 +296,31 @@ class AgentEngine(
                     contextWindowTokens = ContextManager.recommendedWindowTokens(currentRouteModel),
                     thresholdRatio = settings.autoCompactThreshold,
                 )
-                val preparedMsgs = compactOutcome.messages
-                if (compactOutcome.summary != null && compactOutcome.summary != activeCompactedSummary) {
-                    activeCompactedSummary = compactOutcome.summary
-                    chatRepository.updateCompactedSummary(sessionId, compactOutcome.summary)
+                var preparedMsgs = compactOutcome.messages
+                if (compactOutcome.didCompact) {
+                    val updatedSummary = if (compactOutcome.evictedMessages.isNotEmpty()) {
+                        runSemanticCompactionIfHelpful(
+                            previousSummary = activeCompactedSummary,
+                            evicted = compactOutcome.evictedMessages,
+                            settings = settings,
+                            sessionId = sessionId,
+                        ) ?: compactOutcome.summary
+                    } else {
+                        compactOutcome.summary
+                    }
+                    if (!updatedSummary.isNullOrBlank() && updatedSummary != activeCompactedSummary) {
+                        activeCompactedSummary = updatedSummary
+                        chatRepository.updateCompactedSummary(sessionId, updatedSummary)
+                        if (updatedSummary != compactOutcome.summary) {
+                            preparedMsgs = compactOutcome.messages.map { msg ->
+                                if (msg.role == "user" && msg.content.startsWith("[TÓM TẮT NGỮ CẢNH CÁC LƯỢT TRƯỚC]")) {
+                                    msg.copy(content = "[TÓM TẮT NGỮ CẢNH CÁC LƯỢT TRƯỚC]\n$updatedSummary")
+                                } else {
+                                    msg
+                                }
+                            }
+                        }
+                    }
                 }
                 _streamState.value = _streamState.value.copy(
                     didCompactContext = _streamState.value.didCompactContext || compactOutcome.didCompact,
@@ -298,6 +337,7 @@ class AgentEngine(
                     messages = preparedMsgs,
                     settings = settings,
                     sessionId = sessionId,
+                    allowedToolIds = routedTools.routedToolIds,
                 ).collect { ev ->
                     when (ev) {
                         is FailoverStreamEvent.RouteSelected -> {
@@ -387,6 +427,7 @@ class AgentEngine(
                 val workspaceDir = workspaceRepository.workspaceDir(workspace.id)
                 val runInParallel = effectiveToolCalls.size > 1 && effectiveToolCalls.all { isReadOnlyToolCall(it) }
                 val stepMutex = Mutex()
+                val prevUnlockedGroups = unlockedToolGroups.toSet()
 
                 if (runInParallel) {
                     val preparedCalls = effectiveToolCalls.map { tc ->
@@ -414,6 +455,10 @@ class AgentEngine(
                             async(Dispatchers.IO) {
                                 val execRes = executeSingleTool(tc, summary, sessionId, workspace.id, workspaceDir)
                                 stepMutex.withLock {
+                                    usedToolIds.add(tc.name)
+                                    if (tc.name == "activate_tools" && execRes.second) {
+                                        extractUnlockedGroupsFromCall(tc).forEach { unlockedToolGroups.add(it) }
+                                    }
                                     val idx = accumulatedSteps.indexOfLast { it.id == runningStep.id }
                                     if (idx >= 0) {
                                         val prev = accumulatedSteps[idx]
@@ -452,6 +497,7 @@ class AgentEngine(
                     var anyFileMutated = false
                     for (tc in effectiveToolCalls) {
                         coroutineContext.ensureActive()
+                        usedToolIds.add(tc.name)
                         val rawArgSummary = summarizeToolCallArg(tc)
                         val humanTitle = describeToolAction(tc.name, rawArgSummary, settings.appLanguage)
                         val stepId = tc.id.ifBlank { UUID.randomUUID().toString() }
@@ -472,6 +518,9 @@ class AgentEngine(
 
                         val (outputText, ok, touched) = withContext(Dispatchers.IO) {
                             executeSingleTool(tc, rawArgSummary, sessionId, workspace.id, workspaceDir)
+                        }
+                        if (tc.name == "activate_tools" && ok) {
+                            extractUnlockedGroupsFromCall(tc).forEach { unlockedToolGroups.add(it) }
                         }
                         if (touched.isNotEmpty()) {
                             anyFileMutated = true
@@ -506,6 +555,25 @@ class AgentEngine(
                     if (!anyFileMutated && effectiveToolCalls.any { it.name == "office_cli" }) {
                         workspaceRepository.syncWorkspaceFiles(workspace.id, markNewAsAi = true)
                     }
+                }
+
+                if (unlockedToolGroups != prevUnlockedGroups) {
+                    routedTools = ToolRouter.route(
+                        userQuery = userText,
+                        attachedExtensions = attachedExtensions,
+                        hasActivePlugins = hasActivePlugins,
+                        unlockedGroups = unlockedToolGroups,
+                        alreadyUsedToolIds = usedToolIds,
+                    )
+                    dynamicTurnContext = buildDynamicTurnContext(
+                        workspace = workspace,
+                        workspaceDocs = workspaceDocs,
+                        attachedDocs = attachedDocs,
+                        userQuery = userText,
+                        settings = settings,
+                        routedToolIds = routedTools.routedToolIds,
+                        dormantGroupsSummary = routedTools.dormantGroupsSummary,
+                    )
                 }
 
                 _streamState.value = _streamState.value.copy(
@@ -619,7 +687,64 @@ class AgentEngine(
     private fun isReadOnlyToolCall(tc: ToolCallData): Boolean =
         toolExecutionManager.isReadOnlyCall(tc.name, tc.argumentsJson)
 
+    private fun extractUnlockedGroupsFromCall(tc: ToolCallData): List<String> {
+        val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
+        return obj?.get("groups")?.jsonArray
+            ?.mapNotNull { ToolRouteGroup.fromId(it.jsonPrimitive.content)?.id }
+            ?.distinct()
+            .orEmpty()
+    }
+
+    private suspend fun runSemanticCompactionIfHelpful(
+        previousSummary: String?,
+        evicted: List<LlmMessage>,
+        settings: AppSettings,
+        sessionId: String,
+    ): String? {
+        if (evicted.size < 4) return null
+        val route = subAgentEngine?.selectRouteForTier(SubAgentTier.FAST, settings)
+            ?: (settings.activeProviderId to settings.activeModelId)
+        val summaryMsgs = ContextManager.buildSemanticSummaryPrompt(
+            previousSummary = previousSummary,
+            evictedMessages = evicted,
+            responseLanguage = settings.responseLanguage,
+        )
+        return withTimeoutOrNull(10_000L) {
+            runCatching {
+                val acc = StringBuilder()
+                var finalOut: String? = null
+                fallbackManager.streamWithFailover(
+                    primaryProviderId = route.first,
+                    primaryModelId = route.second,
+                    messages = summaryMsgs,
+                    settings = settings,
+                    sessionId = "${sessionId}_compact",
+                    includeTools = false,
+                ).collect { ev ->
+                    if (ev is FailoverStreamEvent.Inner) {
+                        when (val inner = ev.event) {
+                            is StreamEvent.ContentDelta -> acc.append(inner.text)
+                            is StreamEvent.Completed -> finalOut = inner.content
+                            is StreamEvent.ThinkingDelta -> Unit
+                        }
+                    }
+                }
+                (finalOut ?: acc.toString()).trim().takeIf { it.length >= 40 }?.take(3_600)
+            }.getOrNull()
+        }
+    }
+
     private fun summarizeToolCallArg(tc: ToolCallData): String = when (tc.name) {
+        "spawn_subagent" -> {
+            val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
+            val role = obj?.get("role")?.jsonPrimitive?.content ?: "researcher"
+            val task = obj?.get("task")?.jsonPrimitive?.content.orEmpty().take(55)
+            "subagent($role): $task".trim()
+        }
+        "activate_tools" -> {
+            val groups = extractUnlockedGroupsFromCall(tc).joinToString(",")
+            "activate $groups".trim()
+        }
         "task_plan" -> {
             val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
             val goal = obj?.get("goal")?.jsonPrimitive?.content.orEmpty()
@@ -662,6 +787,8 @@ class AgentEngine(
         attachedDocs: List<DocumentEntity>,
         userQuery: String,
         settings: AppSettings,
+        routedToolIds: Set<String>? = null,
+        dormantGroupsSummary: String = "",
     ): String = buildString {
         appendLine("[NEXO_CONTEXT]")
         appendLine("Response Language: ${settings.responseLanguage}")
@@ -741,29 +868,72 @@ class AgentEngine(
             appendLine("[/ACTIVE_PLUGINS]")
         }
 
+        val ragIntent = DocumentRagRepository.classifyRagIntent(userQuery)
         if (attachedDocs.isNotEmpty()) {
             appendLine()
-            appendLine("Attached Documents:")
+            appendLine("Attached Documents (intent=${ragIntent.name}):")
             attachedDocs.forEach { appendLine("- ${it.fileName}") }
-            if (attachedDocs.size <= 2) {
-                for (doc in attachedDocs) {
-                    val preview = documentRagRepository.getCachedContentOrParse(doc, maxChars = 4_500)
-                    if (preview.isNotBlank()) {
-                        appendLine()
-                        appendLine("--- Pre-loaded Cached Content (${doc.fileName}) ---")
-                        appendLine(preview)
+            when (ragIntent) {
+                PromptRagIntent.FORMATTING_OR_TRANSFORM -> {
+                    for (doc in attachedDocs.take(4)) {
+                        val outline = documentRagRepository.buildLightweightOutline(doc)
+                        if (outline.isNotBlank()) appendLine(outline)
+                    }
+                }
+                PromptRagIntent.TARGETED_QA -> {
+                    if (attachedDocs.size <= 2) {
+                        for (doc in attachedDocs) {
+                            val preview = documentRagRepository.getCachedContentOrParse(doc, maxChars = 2_600)
+                            if (preview.isNotBlank()) {
+                                appendLine()
+                                appendLine("--- Pre-loaded Excerpt (${doc.fileName}) ---")
+                                appendLine(preview)
+                            }
+                        }
+                    } else {
+                        attachedDocs.take(5).forEach { doc ->
+                            val outline = documentRagRepository.buildLightweightOutline(doc)
+                            if (outline.isNotBlank()) appendLine(outline)
+                        }
+                    }
+                }
+                PromptRagIntent.FULL_ANALYSIS_OR_SUMMARY -> {
+                    if (attachedDocs.size <= 2) {
+                        for (doc in attachedDocs) {
+                            val preview = documentRagRepository.getCachedContentOrParse(doc, maxChars = 4_500)
+                            if (preview.isNotBlank()) {
+                                appendLine()
+                                appendLine("--- Pre-loaded Cached Content (${doc.fileName}) ---")
+                                appendLine(preview)
+                            }
+                        }
+                    } else {
+                        appendLine("Tip: Multiple files attached (${attachedDocs.size}). You can inspect them concurrently using parallel `spawn_subagent` calls (allow_write=false).")
+                        attachedDocs.take(6).forEach { doc ->
+                            val outline = documentRagRepository.buildLightweightOutline(doc)
+                            if (outline.isNotBlank()) appendLine(outline)
+                        }
                     }
                 }
             }
         }
 
-        val ragHits = documentRagRepository.searchTopChunks(
-            workspaceId = workspace.id,
-            query = userQuery,
-            preferredDocIds = attachedDocs.map { it.id },
-            topK = 4,
-        )
-        if (ragHits.isNotEmpty() && attachedDocs.size > 2) {
+        val shouldSearchWorkspaceRag = when {
+            attachedDocs.isNotEmpty() -> ragIntent != PromptRagIntent.FORMATTING_OR_TRANSFORM &&
+                (attachedDocs.size > 2 || ragIntent == PromptRagIntent.TARGETED_QA)
+            else -> DocumentRagRepository.isLikelyDocumentQuery(userQuery)
+        }
+        val ragHits = if (shouldSearchWorkspaceRag) {
+            documentRagRepository.searchTopChunks(
+                workspaceId = workspace.id,
+                query = userQuery,
+                preferredDocIds = attachedDocs.map { it.id },
+                topK = 4,
+            )
+        } else {
+            emptyList()
+        }
+        if (ragHits.isNotEmpty() && attachedDocs.isNotEmpty()) {
             appendLine()
             appendLine("Relevant Document Excerpts (Hybrid Local Index):")
             ragHits.forEach { (chunk, _) ->
@@ -778,7 +948,7 @@ class AgentEngine(
             }
         }
         appendLine()
-        appendLine(toolRegistry.buildDiscoveryCatalogText())
+        appendLine(toolRegistry.buildCompactDiscoveryCatalogText(routedToolIds, dormantGroupsSummary))
         append("[/NEXO_CONTEXT]")
     }
 
@@ -972,13 +1142,11 @@ class AgentEngine(
 === TOOL 4: `plugin_call` (parameters: `plugin_id`, optional `params` JSON object, optional `path_suffix`) ===
 - Call any enabled custom API Plugin listed in `[ACTIVE_PLUGINS]` using its exact `plugin_id`.
 
-=== TOOL ECOSYSTEM DISCOVERY ===
-You have access to NexoAI's modular Local Tool Ecosystem listed in `[ACTIVE_LOCAL_TOOL_ECOSYSTEM]` (which reflects live user enable/disable toggles & runtime availability):
-- Structured Office Tools: `excel_workbook_tool` (multi-sheet books, formulas, namedRanges, audit/recalc, inspect), `word_document_tool`, `pdf_document_tool` (including offline ML Kit OCR), `powerpoint_deck_tool`, `office_compare_tool`, `office_convert_tool`, plus unified `office_cli`.
-- Data Processing & Pipelines (no Python needed): `data_csv_json_tool` (inspect, stats, clean_missing, deduplicate, filter, sort, convert), `data_transform_tool` (Power Query multi-step pipelines + Room saved pipelines), `local_sql_tool` (import tables & parameterized SQL-like SELECT/WHERE/GROUP BY queries).
-- File Management & Versioning: `file_search_tool`, `file_metadata_tool`, `file_manage_tool` (sandboxed copy/move/zip/unzip/delete with user confirmation), `file_version_tool` (snapshots & safe rollback).
-- Automation, Workflows & Validation: `automation_pipeline_tool` (batch recipes & VBA `.bas` inspector), `workflow_run_tool` (multi-step DAG orchestrator with retries & checkpointing), `validation_tool` (post-edit integrity & formula audit), `web_fetch`, `memory_tool`, `plugin_call`, `task_plan`.
-- IMPORTANT: Prefer calling the specialized modular tool (`excel_workbook_tool`, `data_csv_json_tool`, `data_transform_tool`, `validation_tool`, `workflow_run_tool`, etc.) or `office_cli` directly to actually create/edit/analyze/verify files — never claim an action succeeded without executing the tool and checking its result. If a capability is unavailable on Android (e.g. direct VBA COM macro execution or legacy binary `.doc`/`.xls`/`.ppt` editing without JNI), state it honestly.
+=== TOOL ECOSYSTEM DISCOVERY, ROUTING & SUB-AGENTS ===
+- Dynamic Tool Routing (`[ACTIVE_ROUTED_TOOLS]`): Only the tools relevant to the user's task are attached to save tokens. If you need a specialized dormant tool group (`excel_data`, `office_specialists`, `file_workflow`, `web_plugin`), call `activate_tools(groups=[...])` to unlock its schema for your next turn.
+- Context-Isolated Sub-Agents (`spawn_subagent`): When analyzing 2+ heavy documents, comparing datasets, or auditing existing Office files, delegate focused sub-tasks to `spawn_subagent(role="researcher|analyst|writer|reviewer", files=[...], task="...", allow_write=false)` — multiple read-only sub-agents execute in parallel and return crisp summaries without bloating main context.
+- Zero-Cost Auto-Verify Loop: After writing `.xlsx`/`.docx`/`.pptx`/`.pdf` files, an automatic verifier appends `[Auto-Verify OK: ...]` or `[AUTO_VERIFY_WARNING — FIX REQUIRED BEFORE ANSWERING USER]`. If `[AUTO_VERIFY_WARNING` appears, fix the reported formula or XML issue immediately before answering the user!
+- IMPORTANT: Prefer calling the specialized modular tool (`excel_workbook_tool`, `data_csv_json_tool`, `data_transform_tool`, `validation_tool`, `workflow_run_tool`, etc.) or `office_cli` directly to create/edit/analyze/verify files — never claim an action succeeded without executing the tool. If a capability is unavailable on Android (e.g. COM macro execution), state it honestly.
 
 === TOOL 5: `task_plan` (parameters: `goal`, `tasks` array of `{id, title, status: pending|in_progress|done}`) ===
 - AUTOMATIC TASK PLANNING: Whenever the user submits a long prompt (>250 chars), asks for 2+ deliverables, or requests multi-step analysis/document creation, call `task_plan` FIRST to publish your concise step-by-step plan, update task statuses as you progress, and mark all tasks `done` before delivering your final answer."""
@@ -1054,6 +1222,20 @@ You have access to NexoAI's modular Local Tool Ecosystem listed in `[ACTIVE_LOCA
                     "en" -> "Validating document & formula integrity"
                     "id" -> "Memvalidasi integritas dokumen & rumus"
                     else -> "Đang kiểm tra tính toàn vẹn tài liệu & công thức"
+                }
+            }
+            if (toolName == "spawn_subagent") {
+                return when (langCode) {
+                    "en" -> "Running specialized AI sub-agent ($rawCmd)"
+                    "id" -> "Menjalankan sub-agen AI spesialis ($rawCmd)"
+                    else -> "Đang chạy sub-agent chuyên trách ($rawCmd)"
+                }
+            }
+            if (toolName == "activate_tools") {
+                return when (langCode) {
+                    "en" -> "Loading specialized tool schemas"
+                    "id" -> "Memuat skema alat spesialis"
+                    else -> "Đang nạp nhóm công cụ chuyên sâu"
                 }
             }
             if (toolName == "task_plan") {

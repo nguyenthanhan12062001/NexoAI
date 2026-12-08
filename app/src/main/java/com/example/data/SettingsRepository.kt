@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.ui.i18n.AppLanguageOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -18,6 +19,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.util.Locale
 
 private val Context.dataStore by preferencesDataStore(
     name = "nexo_settings",
@@ -104,8 +106,8 @@ data class AppSettings(
     val activeModelId: String = "kilo-auto/free",
     val autoFallbackEnabled: Boolean = true,
     val fallbackChain: List<FallbackRule> = defaultFallbackChain(),
-    val appLanguage: String = "vi", // "vi", "en", "id"
-    val responseLanguage: String = "Tiếng Việt",
+    val appLanguage: String = SettingsRepository.resolveSystemDefaultLanguage().code, // "vi", "en", "id"
+    val responseLanguage: String = SettingsRepository.resolveSystemDefaultLanguage().responseLangValue,
     val fastModeEnabled: Boolean = true,
     val aiStylePreset: AiStylePreset = AiStylePreset.ADAPTIVE,
     val customInstructions: String = "",
@@ -174,6 +176,11 @@ class SettingsRepository(private val context: Context) {
             AppSettings.defaultFallbackChain()
         }
 
+        val systemDefaultLang = resolveSystemDefaultLanguage()
+        val resolvedAppLang = prefs[Keys.APP_LANGUAGE] ?: systemDefaultLang.code
+        val resolvedResponseLang = prefs[Keys.RESPONSE_LANGUAGE]
+            ?: AppLanguageOption.fromCode(resolvedAppLang).responseLangValue
+
         AppSettings(
             isDarkMode = prefs[Keys.DARK_MODE] ?: true,
             fontPreset = fontPreset,
@@ -190,8 +197,8 @@ class SettingsRepository(private val context: Context) {
             activeModelId = prefs[Keys.ACTIVE_MODEL_ID] ?: "kilo-auto/free",
             autoFallbackEnabled = prefs[Keys.AUTO_FALLBACK] ?: true,
             fallbackChain = parsedChain,
-            appLanguage = prefs[Keys.APP_LANGUAGE] ?: "vi",
-            responseLanguage = prefs[Keys.RESPONSE_LANGUAGE] ?: "Tiếng Việt",
+            appLanguage = resolvedAppLang,
+            responseLanguage = resolvedResponseLang,
             fastModeEnabled = prefs[Keys.FAST_MODE_ENABLED] ?: true,
             aiStylePreset = AiStylePreset.fromName(prefs[Keys.AI_STYLE_PRESET]),
             customInstructions = prefs[Keys.CUSTOM_INSTRUCTIONS].orEmpty(),
@@ -205,6 +212,16 @@ class SettingsRepository(private val context: Context) {
             customApiKey = prefs[Keys.CUSTOM_API_KEY].orEmpty(),
             customModelId = prefs[Keys.CUSTOM_MODEL_ID].orEmpty(),
         )
+    }
+
+    companion object {
+        fun resolveSystemDefaultLanguage(locale: Locale = Locale.getDefault()): AppLanguageOption {
+            return when (locale.language.lowercase(Locale.ROOT)) {
+                "vi" -> AppLanguageOption.VI
+                "id", "in" -> AppLanguageOption.ID
+                else -> AppLanguageOption.EN
+            }
+        }
     }
 
     suspend fun getSnapshot(): AppSettings = settingsFlow.first()

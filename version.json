@@ -3,26 +3,35 @@
   "appId": "com.nexo.officeai",
   "appName": "NexoAI",
   "activeChannel": "stable",
-  "nextVersionCode": 12,
+  "nextVersionCode": 14,
   "stable": {
-    "versionName": "1.4.0",
-    "versionCode": 11,
+    "versionName": "1.5.0",
+    "versionCode": 13,
     "minSupportedVersionCode": 1,
-    "tag": "v1.4.0",
+    "tag": "v1.5.0",
     "releaseDate": "2026-12-08",
     "status": "released",
-    "releaseNotes": "NexoAI v1.4.0: Nâng cấp toàn diện bộ 3 công cụ tạo tài liệu nâng cao — Excel Dashboard (5 bộ theme, thẻ KPI đầu trang, đa biểu đồ & đa chuỗi bar/hbar/line/area/pie/doughnut, dataBar, colorScale, top10, trang ngang), Word Pro (preset executive/emerald/minimal, trang bìa [[COVER:]], hộp callout ngữ nghĩa, code block, checklist, bảng lặp tiêu đề & căn lề), PowerPoint Pro (theme midnight/corporate/ocean, biểu đồ vector OOXML nhúng trong slide, lưới Bento/SWOT, slide section & trích dẫn, Speaker Notes) cùng trình xem trước nâng cấp."
+    "releaseNotes": "NexoAI v1.5.0: Tối ưu trí tuệ AI & tiết kiệm token toàn diện — Ngôn ngữ mặc định lần đầu mở tự động theo hệ thống (Việt/Anh/Indonesia), Sub-Agent cô lập ngữ cảnh & tự chọn model theo độ khó (`spawn_subagent` chạy song song an toàn), Dynamic Tool Routing & kích hoạt công cụ theo nhu cầu (`activate_tools`), Nén ngữ cảnh thông minh + tóm tắt ngữ nghĩa cuộn (Semantic Rolling Summarizer), Vòng lặp tự kiểm lỗi công thức/XML Office (Office Auto-Verify) và Tải trước RAG theo ý định người dùng."
   },
   "beta": {
-    "versionName": "1.4.0-beta.1",
-    "versionCode": 12,
+    "versionName": "1.5.0-beta.1",
+    "versionCode": 14,
     "minSupportedVersionCode": 1,
-    "tag": "v1.4.0-beta.1",
+    "tag": "v1.5.0-beta.1",
     "releaseDate": "2026-12-08",
     "status": "standby",
-    "releaseNotes": "Nhánh Beta sẵn sàng cho các bản thử nghiệm sau v1.4.0."
+    "releaseNotes": "Nhánh Beta sẵn sàng cho các bản thử nghiệm sau v1.5.0."
   },
   "history": [
+    {
+      "channel": "stable",
+      "versionName": "1.5.0",
+      "versionCode": 13,
+      "minSupportedVersionCode": 1,
+      "tag": "v1.5.0",
+      "releaseDate": "2026-12-08",
+      "releaseNotes": "NexoAI v1.5.0: Tối ưu trí tuệ AI & tiết kiệm token toàn diện — Ngôn ngữ mặc định lần đầu mở tự động theo hệ thống (Việt/Anh/Indonesia), Sub-Agent cô lập ngữ cảnh & tự chọn model theo độ khó (`spawn_subagent` chạy song song an toàn), Dynamic Tool Routing & kích hoạt công cụ theo nhu cầu (`activate_tools`), Nén ngữ cảnh thông minh + tóm tắt ngữ nghĩa cuộn (Semantic Rolling Summarizer), Vòng lặp tự kiểm lỗi công thức/XML Office (Office Auto-Verify) và Tải trước RAG theo ý định người dùng."
+    },
     {
       "channel": "stable",
       "versionName": "1.4.0",

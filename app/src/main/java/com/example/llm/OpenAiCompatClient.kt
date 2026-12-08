@@ -47,10 +47,11 @@ class OpenAiCompatClient(
         settings: AppSettings,
         sessionId: String,
         includeOfficeCliTool: Boolean = true,
+        allowedToolIds: Set<String>? = null,
     ): Flow<StreamEvent> = flow {
         val provider = ProviderType.fromId(providerId)
         if (provider == ProviderType.GEMINI) {
-            streamGemini(modelId, messages, settings, includeOfficeCliTool).collect { emit(it) }
+            streamGemini(modelId, messages, settings, includeOfficeCliTool, allowedToolIds).collect { emit(it) }
             return@flow
         }
 
@@ -90,6 +91,7 @@ class OpenAiCompatClient(
                 modelId = modelId,
                 messages = if (stripImages) normalized.map { it.copy(imageAttachments = emptyList()) } else normalized,
                 includeOfficeCliTool = includeOfficeCliTool,
+                allowedToolIds = allowedToolIds,
                 sessionId = sessionId,
                 includeCacheExtras = useCacheExtras,
             )
@@ -291,6 +293,7 @@ class OpenAiCompatClient(
         messages: List<LlmMessage>,
         settings: AppSettings,
         includeOfficeCliTool: Boolean,
+        allowedToolIds: Set<String>? = null,
     ): Flow<StreamEvent> = flow {
         val apiKey = settings.geminiApiKey.trim()
         if (apiKey.isBlank()) {
@@ -374,7 +377,7 @@ class OpenAiCompatClient(
             }
             put("contents", contentsArray)
             if (includeOfficeCliTool) {
-                val dynamicGeminiDecls = toolRegistry?.buildGeminiFunctionDeclarations()?.takeIf { it.isNotEmpty() }
+                val dynamicGeminiDecls = toolRegistry?.buildGeminiFunctionDeclarations(allowedToolIds = allowedToolIds)?.takeIf { it.isNotEmpty() }
                 if (dynamicGeminiDecls != null) {
                     putJsonArray("tools") {
                         add(
@@ -669,6 +672,7 @@ class OpenAiCompatClient(
         modelId: String,
         messages: List<LlmMessage>,
         includeOfficeCliTool: Boolean,
+        allowedToolIds: Set<String>? = null,
         sessionId: String,
         includeCacheExtras: Boolean,
     ): JsonObject = buildJsonObject {
@@ -745,7 +749,7 @@ class OpenAiCompatClient(
             }
         }
         if (includeOfficeCliTool) {
-            val dynamicOpenAiTools = toolRegistry?.buildOpenAiToolsJson()?.takeIf { it.isNotEmpty() }
+            val dynamicOpenAiTools = toolRegistry?.buildOpenAiToolsJson(allowedToolIds = allowedToolIds)?.takeIf { it.isNotEmpty() }
             if (dynamicOpenAiTools != null) {
                 put("tools", dynamicOpenAiTools)
             } else {

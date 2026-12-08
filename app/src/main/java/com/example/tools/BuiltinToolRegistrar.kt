@@ -1,6 +1,9 @@
 package com.example.tools
 
 import android.content.Context
+import com.example.agent.SubAgentEngine
+import com.example.agent.SubAgentRole
+import com.example.agent.SubAgentTier
 import com.example.agent.TaskPlanItem
 import com.example.agent.WorkflowOrchestrator
 import com.example.agent.WorkflowTaskInput
@@ -79,6 +82,7 @@ object BuiltinToolRegistrar {
         automationEngine: AutomationEngine,
         workflowOrchestratorProvider: () -> WorkflowOrchestrator,
         onTaskPlanUpdated: ((goal: String, tasks: List<TaskPlanItem>) -> Unit)? = null,
+        subAgentEngineProvider: (() -> SubAgentEngine?)? = null,
     ) {
         registerCoreTools(
             registry = registry,
@@ -88,6 +92,7 @@ object BuiltinToolRegistrar {
             skillPluginRepository = skillPluginRepository,
             httpClient = httpClient,
             onTaskPlanUpdated = onTaskPlanUpdated,
+            subAgentEngineProvider = subAgentEngineProvider,
         )
         registerOfficeTools(registry, appContext, fileVersionRepository)
         registerDataTools(registry, fileVersionRepository, dataTransformationEngine)
@@ -108,6 +113,7 @@ object BuiltinToolRegistrar {
         skillPluginRepository: SkillPluginRepository,
         httpClient: OkHttpClient,
         onTaskPlanUpdated: ((goal: String, tasks: List<TaskPlanItem>) -> Unit)?,
+        subAgentEngineProvider: (() -> SubAgentEngine?)?,
     ) {
         registry.register(
             object : LocalToolHandler {
@@ -425,6 +431,114 @@ object BuiltinToolRegistrar {
                         }
                     }.trim()
                     return ok(metadata.id, formatted)
+                }
+            },
+        )
+
+        registry.register(
+            object : LocalToolHandler {
+                override val metadata = ToolMetadata(
+                    id = "spawn_subagent",
+                    displayName = "Context-Isolated Sub-Agent",
+                    category = ToolCategory.AUTOMATION,
+                    description = "Delegate a focused sub-task (reading long PDFs, analyzing spreadsheets, auditing documents, or drafting files) to an isolated worker sub-agent. Multiple read-only sub-agents (allow_write=false) execute in parallel automatically and return concise summaries to save main context tokens.",
+                    parameterSchema = schemaObj(
+                        props = mapOf(
+                            "role" to propEnum("Specialist role", listOf("researcher", "analyst", "writer", "reviewer")),
+                            "task" to propStr("Self-contained instruction specifying exact files, questions, and expected concise output format"),
+                            "files" to buildJsonObject {
+                                put("type", "array")
+                                put("description", "Optional workspace filenames for this sub-agent to focus on")
+                                putJsonObject("items") { put("type", "string") }
+                            },
+                            "tier" to propEnum("Model tier (defaults to fast for researcher/reviewer, balanced for analyst/writer)", listOf("fast", "balanced", "smart")),
+                            "allow_write" to propBool("Set true ONLY if this sub-agent must create or edit files; false keeps it read-only & parallel-safe (default false)"),
+                        ),
+                        required = listOf("task"),
+                    ),
+                    requiredPermissions = setOf(ToolPermission.READ, ToolPermission.WRITE, ToolPermission.EXECUTE),
+                    riskLevel = ToolRiskLevel.MEDIUM,
+                    timeoutMs = 110_000L,
+                    isReadOnlyByDefault = true,
+                )
+
+                override fun isReadOnlyInvocation(args: JsonObject): Boolean =
+                    !(args["allow_write"]?.jsonPrimitive?.booleanOrNull ?: false)
+
+                override suspend fun execute(args: JsonObject, ctx: ToolExecutionContext): ToolExecutionResult {
+                    val engine = subAgentEngineProvider?.invoke()
+                        ?: return fail(metadata.id, "SubAgentEngine is not configured in this environment.")
+                    val task = args.str("task")?.trim().orEmpty()
+                    if (task.isBlank()) return fail(metadata.id, "Missing 'task' for spawn_subagent.")
+                    val role = SubAgentRole.fromId(args.str("role"))
+                    val tier = SubAgentTier.fromId(args.str("tier"), role)
+                    val allowWrite = args["allow_write"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val files = args["files"]?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.content.takeIf { s -> s.isNotBlank() } }
+                        .orEmpty()
+
+                    val res = engine.runSubAgent(
+                        role = role,
+                        task = task,
+                        targetFiles = files,
+                        tier = tier,
+                        allowWrite = allowWrite,
+                        ctx = ctx,
+                    )
+                    val outputText = buildString {
+                        appendLine("[Sub-Agent ${res.role.id} | route=${res.modelRoute} | steps=${res.stepsUsed}]")
+                        appendLine(res.summary)
+                    }.trim()
+                    return if (res.success) {
+                        ok(metadata.id, outputText, touched = res.touchedFiles)
+                    } else {
+                        fail(metadata.id, outputText)
+                    }
+                }
+            },
+        )
+
+        registry.register(
+            object : LocalToolHandler {
+                override val metadata = ToolMetadata(
+                    id = "activate_tools",
+                    displayName = "On-Demand Tool Group Loader",
+                    category = ToolCategory.AUTOMATION,
+                    description = "Unlock dormant tool groups into active tool schemas for the next step when needed: excel_data, office_specialists, file_workflow, web_plugin.",
+                    parameterSchema = schemaObj(
+                        props = mapOf(
+                            "groups" to buildJsonObject {
+                                put("type", "array")
+                                put("description", "Group IDs to unlock: excel_data | office_specialists | file_workflow | web_plugin")
+                                putJsonObject("items") { put("type", "string") }
+                            },
+                        ),
+                        required = listOf("groups"),
+                    ),
+                    requiredPermissions = setOf(ToolPermission.READ),
+                    riskLevel = ToolRiskLevel.LOW,
+                    isReadOnlyByDefault = true,
+                )
+
+                override suspend fun execute(args: JsonObject, ctx: ToolExecutionContext): ToolExecutionResult {
+                    val requested = args["groups"]?.jsonArray
+                        ?.mapNotNull { ToolRouteGroup.fromId(it.jsonPrimitive.content) }
+                        ?.distinct()
+                        .orEmpty()
+                    if (requested.isEmpty()) {
+                        return fail(metadata.id, "No valid group specified. Valid groups: excel_data, office_specialists, file_workflow, web_plugin.")
+                    }
+                    val unlockedList = requested.flatMap { it.toolIds }.distinct()
+                    return ToolExecutionResult(
+                        toolId = metadata.id,
+                        status = ExecutionStatus.COMPLETED,
+                        output = "Activated tool groups [${requested.joinToString { it.id }}]: ${unlockedList.joinToString(", ")}. Their schemas are now available for your next call.",
+                        dataJson = buildJsonObject {
+                            putJsonArray("unlocked_groups") {
+                                requested.forEach { add(JsonPrimitive(it.id)) }
+                            }
+                        },
+                    )
                 }
             },
         )

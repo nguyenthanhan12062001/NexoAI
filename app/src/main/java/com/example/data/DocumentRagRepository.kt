@@ -241,6 +241,21 @@ class DocumentRagRepository(
         .filter { it.length >= 2 }
         .distinct()
 
+    /**
+     * Builds a compact structural outline (~300-500 chars) listing section/sheet/slide headers
+     * and an opening snippet so formatting or multi-doc turns avoid dumping 4,500 chars blindly.
+     */
+    suspend fun buildLightweightOutline(doc: DocumentEntity, maxChars: Int = 520): String {
+        val chunks = ensureIndexed(doc)
+        if (chunks.isEmpty()) return "${doc.fileName} (${doc.extension.uppercase()}, empty or binary)"
+        val sections = chunks.map { it.sectionLabel }.distinct().take(12)
+        val firstSnippet = chunks.first().content.replace(Regex("""\s+"""), " ").trim().take(200)
+        return buildString {
+            appendLine("Outline `${doc.fileName}` (${chunks.size} indexed sections): ${sections.joinToString(" | ")}")
+            if (firstSnippet.isNotBlank()) append("Opening: $firstSnippet...")
+        }.trim().take(maxChars)
+    }
+
     private fun countOccurrences(haystack: String, needle: String): Int {
         var count = 0
         var idx = 0
@@ -255,5 +270,47 @@ class DocumentRagRepository(
 
     companion object {
         private val DIACRITIC_REGEX = Regex("""\p{InCombiningDiacriticalMarks}+""")
+
+        enum class PromptRagIntent {
+            FORMATTING_OR_TRANSFORM,
+            TARGETED_QA,
+            FULL_ANALYSIS_OR_SUMMARY,
+        }
+
+        fun classifyRagIntent(userQuery: String): PromptRagIntent {
+            val q = userQuery.lowercase(Locale.ROOT).trim()
+            val formatKeywords = listOf(
+                "format a4", "in a4", "khổ a4", "xoay ngang", "landscape", "portrait",
+                "watermark", "đóng dấu", "ký tên", "chữ ký", "stamp", "ghép file", "merge",
+                "tách trang", "split", "chuyển sang", "convert", "đổi tên", "rename", "nén file",
+                "dịch pdf", "translate",
+            )
+            if (formatKeywords.any { q.contains(it) }) {
+                return PromptRagIntent.FORMATTING_OR_TRANSFORM
+            }
+            val fullKeywords = listOf(
+                "tóm tắt", "summarize", "summary", "review", "đọc toàn bộ", "tổng hợp",
+                "phân tích", "analyze", "lập báo cáo", "tạo slide", "tạo excel", "tạo word",
+                "chi tiết", "toàn văn", "full",
+            )
+            if (fullKeywords.any { q.contains(it) }) {
+                return PromptRagIntent.FULL_ANALYSIS_OR_SUMMARY
+            }
+            return PromptRagIntent.TARGETED_QA
+        }
+
+        fun isLikelyDocumentQuery(userQuery: String): Boolean {
+            val q = userQuery.lowercase(Locale.ROOT).trim()
+            if (q.length < 10) return false
+            val casualOnly = setOf("hi", "hello", "chào", "xin chào", "chào bạn", "ok", "thanks", "cảm ơn", "halo")
+            if (q in casualOnly) return false
+            val docSignals = listOf(
+                ".pdf", ".docx", ".xlsx", ".pptx", ".csv", ".txt", ".md",
+                "file", "tài liệu", "hợp đồng", "báo cáo", "bảng", "sheet", "trang",
+                "workspace", "trong thư mục", "tệp", "dữ liệu", "số liệu", "doanh thu",
+                "slide", "mẫu", "template",
+            )
+            return docSignals.any { q.contains(it) } || q.length >= 28
+        }
     }
 }

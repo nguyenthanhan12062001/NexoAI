@@ -10,8 +10,10 @@ enum class AppLanguageOption(val code: String, val nativeLabel: String, val resp
     ;
 
     companion object {
-        fun fromCode(code: String): AppLanguageOption =
-            entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: VI
+        fun fromCode(code: String): AppLanguageOption = when {
+            code.equals("in", ignoreCase = true) -> ID
+            else -> entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: VI
+        }
     }
 }
 

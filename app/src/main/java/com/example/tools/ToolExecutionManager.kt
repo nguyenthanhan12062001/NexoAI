@@ -2,6 +2,8 @@ package com.example.tools
 
 import com.example.data.db.ToolEcosystemDao
 import com.example.data.db.ToolExecutionLogEntity
+import com.example.llm.ContextManager
+import com.example.validation.OfficeAutoVerifier
 import com.example.validation.ValidationEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -161,9 +163,34 @@ class ToolExecutionManager(
             )
         }
 
+        val verifiedOutput = if (
+            rawResult.isSuccess &&
+            rawResult.touchedFiles.isNotEmpty() &&
+            !handler.isReadOnlyInvocation(args) &&
+            toolId in OFFICE_VERIFY_TOOL_IDS
+        ) {
+            val report = runCatching {
+                OfficeAutoVerifier.verifyTouchedOfficeFiles(
+                    appContext = ctx.context,
+                    workspaceDir = ctx.workspaceDir,
+                    touchedFileNames = rawResult.touchedFiles,
+                    existingOutput = rawResult.output,
+                )
+            }.getOrNull()
+            if (report != null && report.summaryText.isNotBlank()) {
+                "${rawResult.output.trimEnd()}\n${report.summaryText}"
+            } else {
+                rawResult.output
+            }
+        } else {
+            rawResult.output
+        }
+
+        val compressedOutput = ContextManager.compressToolObservation(verifiedOutput, maxChars = 14_000)
+
         val redactedResult = rawResult.copy(
             executionId = executionId,
-            output = SecretRedactor.redact(rawResult.output),
+            output = SecretRedactor.redact(compressedOutput),
             error = rawResult.error?.let { SecretRedactor.redact(it) },
             durationMs = (System.currentTimeMillis() - startedAt).coerceAtLeast(1L),
         )
@@ -172,6 +199,17 @@ class ToolExecutionManager(
             category = handler.metadata.category.name,
             inputSummary = SecretRedactor.redact(args.toString().take(200)),
             result = redactedResult,
+        )
+    }
+
+    companion object {
+        private val OFFICE_VERIFY_TOOL_IDS = setOf(
+            "office_cli",
+            "excel_workbook_tool",
+            "word_document_tool",
+            "pdf_document_tool",
+            "powerpoint_deck_tool",
+            "office_convert_tool",
         )
     }
 
