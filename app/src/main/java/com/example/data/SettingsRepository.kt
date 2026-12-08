@@ -64,6 +64,19 @@ enum class AccentPreset(val label: String, val primaryHex: Long, val secondaryHe
     ELECTRIC_INDIGO("Chàm rực rỡ", 0xFF6366F1, 0xFFA855F7),
 }
 
+enum class AiStylePreset {
+    ADAPTIVE,
+    CONCISE,
+    EXECUTIVE,
+    DETAILED,
+    ;
+
+    companion object {
+        fun fromName(name: String?): AiStylePreset =
+            entries.firstOrNull { it.name == name } ?: ADAPTIVE
+    }
+}
+
 @Serializable
 data class FallbackRule(
     val providerId: String,
@@ -89,6 +102,9 @@ data class AppSettings(
     val appLanguage: String = "vi", // "vi", "en", "id"
     val responseLanguage: String = "Tiếng Việt",
     val fastModeEnabled: Boolean = true,
+    val aiStylePreset: AiStylePreset = AiStylePreset.ADAPTIVE,
+    val customInstructions: String = "",
+    val adaptiveLearningEnabled: Boolean = true,
     val hasCompletedOnboarding: Boolean = false,
     val dismissedUpdateVersion: String = "",
     val autoCompactThreshold: Float = 0.80f,
@@ -128,6 +144,9 @@ class SettingsRepository(private val context: Context) {
         val APP_LANGUAGE = stringPreferencesKey("app_language")
         val RESPONSE_LANGUAGE = stringPreferencesKey("response_language")
         val FAST_MODE_ENABLED = booleanPreferencesKey("fast_mode_enabled")
+        val AI_STYLE_PRESET = stringPreferencesKey("ai_style_preset")
+        val CUSTOM_INSTRUCTIONS = stringPreferencesKey("custom_instructions")
+        val ADAPTIVE_LEARNING = booleanPreferencesKey("adaptive_learning")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         val DISMISSED_UPDATE_VERSION = stringPreferencesKey("dismissed_update_version")
         val COMPACT_THRESHOLD = floatPreferencesKey("compact_threshold")
@@ -169,6 +188,9 @@ class SettingsRepository(private val context: Context) {
             appLanguage = prefs[Keys.APP_LANGUAGE] ?: "vi",
             responseLanguage = prefs[Keys.RESPONSE_LANGUAGE] ?: "Tiếng Việt",
             fastModeEnabled = prefs[Keys.FAST_MODE_ENABLED] ?: true,
+            aiStylePreset = AiStylePreset.fromName(prefs[Keys.AI_STYLE_PRESET]),
+            customInstructions = prefs[Keys.CUSTOM_INSTRUCTIONS].orEmpty(),
+            adaptiveLearningEnabled = prefs[Keys.ADAPTIVE_LEARNING] ?: true,
             hasCompletedOnboarding = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
             dismissedUpdateVersion = prefs[Keys.DISMISSED_UPDATE_VERSION].orEmpty(),
             autoCompactThreshold = prefs[Keys.COMPACT_THRESHOLD] ?: 0.80f,
@@ -287,6 +309,18 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setFastModeEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.FAST_MODE_ENABLED] = enabled }
+    }
+
+    suspend fun setAiStylePreset(preset: AiStylePreset) {
+        context.dataStore.edit { it[Keys.AI_STYLE_PRESET] = preset.name }
+    }
+
+    suspend fun setCustomInstructions(instructions: String) {
+        context.dataStore.edit { it[Keys.CUSTOM_INSTRUCTIONS] = instructions.trim().take(1200) }
+    }
+
+    suspend fun setAdaptiveLearningEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.ADAPTIVE_LEARNING] = enabled }
     }
 
     suspend fun setOnboardingCompleted(completed: Boolean) {

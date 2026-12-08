@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "workflowSystemName": "NexoAI CI/CD Lifecycle",
-  "currentWorkflowVersion": "2.0.0",
+  "currentWorkflowVersion": "2.0.1",
   "workflowTagPrefix": "wf-v",
   "appTagNote": "Workflow tags (wf-vX.Y.Z) are strictly separated from application release tags (vX.Y.Z / vX.Y.Z-beta.N).",
   "trackedPaths": [
@@ -75,6 +75,13 @@
       "date": "2026-12-08",
       "changeType": "breaking",
       "summary": "Tách kiến trúc CI Validation, Reusable JNI+APK Build (ký bằng 4 release secrets), Release Stable/Beta độc lập, Changelog tự động, Provenance truy nguyên và Workflow Audit."
+    },
+    {
+      "workflowVersion": "2.0.1",
+      "tag": "wf-v2.0.1",
+      "date": "2026-12-08",
+      "changeType": "patch",
+      "summary": "Sửa lỗi job publish trong release-stable.yml và release-beta.yml khi chạy gh release create không có .git bằng --repo, --target và --notes-file an toàn."
     }
   ]
 }

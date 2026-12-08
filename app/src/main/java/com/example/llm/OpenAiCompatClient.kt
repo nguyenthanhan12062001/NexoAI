@@ -81,10 +81,10 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
             provider == ProviderType.OPENCODE_ZEN ||
             provider == ProviderType.OPENAI_COMPAT
 
-        suspend fun executeStreamAttempt(useCacheExtras: Boolean): Unit {
+        suspend fun executeStreamAttempt(useCacheExtras: Boolean, stripImages: Boolean = false): Unit {
             val payload = buildOpenAiPayload(
                 modelId = modelId,
-                messages = normalized,
+                messages = if (stripImages) normalized.map { it.copy(imageAttachments = emptyList()) } else normalized,
                 includeOfficeCliTool = includeOfficeCliTool,
                 sessionId = sessionId,
                 includeCacheExtras = useCacheExtras,
@@ -250,18 +250,35 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
             }
         }
 
+        val hasImages = normalized.any { it.imageAttachments.isNotEmpty() }
         if (allowCacheExtras) {
             try {
-                executeStreamAttempt(useCacheExtras = true)
+                executeStreamAttempt(useCacheExtras = true, stripImages = false)
             } catch (e: LlmException) {
                 if (e.httpCode == 400) {
-                    executeStreamAttempt(useCacheExtras = false)
+                    try {
+                        executeStreamAttempt(useCacheExtras = false, stripImages = false)
+                    } catch (e2: LlmException) {
+                        if (hasImages && e2.httpCode == 400) {
+                            executeStreamAttempt(useCacheExtras = false, stripImages = true)
+                        } else {
+                            throw e2
+                        }
+                    }
                 } else {
                     throw e
                 }
             }
         } else {
-            executeStreamAttempt(useCacheExtras = false)
+            try {
+                executeStreamAttempt(useCacheExtras = false, stripImages = false)
+            } catch (e: LlmException) {
+                if (hasImages && e.httpCode == 400) {
+                    executeStreamAttempt(useCacheExtras = false, stripImages = true)
+                } else {
+                    throw e
+                }
+            }
         }
     }.flowOn(Dispatchers.IO)
 
@@ -286,6 +303,16 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
                             put("role", "user")
                             putJsonArray("parts") {
                                 add(buildJsonObject { put("text", msg.content) })
+                                for (img in msg.imageAttachments) {
+                                    add(
+                                        buildJsonObject {
+                                            putJsonObject("inlineData") {
+                                                put("mimeType", img.mimeType)
+                                                put("data", img.base64Data)
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         },
                     )
@@ -398,6 +425,29 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
                                                 }
                                             }
                                             putJsonArray("required") { add(JsonPrimitive("action")) }
+                                        }
+                                    },
+                                )
+                                add(
+                                    buildJsonObject {
+                                        put("name", "web_fetch")
+                                        put(
+                                            "description",
+                                            "Fetch and extract readable article/page text and Markdown from a public HTTP/HTTPS web URL so it can be summarized or saved to workspace files.",
+                                        )
+                                        putJsonObject("parameters") {
+                                            put("type", "OBJECT")
+                                            putJsonObject("properties") {
+                                                putJsonObject("url") {
+                                                    put("type", "STRING")
+                                                    put("description", "Full HTTP or HTTPS URL to fetch")
+                                                }
+                                                putJsonObject("max_chars") {
+                                                    put("type", "INTEGER")
+                                                    put("description", "Optional maximum character count to extract (default 18000)")
+                                                }
+                                            }
+                                            putJsonArray("required") { add(JsonPrimitive("url")) }
                                         }
                                     },
                                 )
@@ -550,7 +600,28 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
                 add(
                     buildJsonObject {
                         put("role", msg.role)
-                        put("content", msg.content)
+                        if (msg.role == "user" && msg.imageAttachments.isNotEmpty()) {
+                            putJsonArray("content") {
+                                add(
+                                    buildJsonObject {
+                                        put("type", "text")
+                                        put("text", msg.content)
+                                    },
+                                )
+                                for (img in msg.imageAttachments) {
+                                    add(
+                                        buildJsonObject {
+                                            put("type", "image_url")
+                                            putJsonObject("image_url") {
+                                                put("url", "data:${img.mimeType};base64,${img.base64Data}")
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        } else {
+                            put("content", msg.content)
+                        }
                         if (msg.role == "assistant" && msg.toolCalls.isNotEmpty()) {
                             putJsonArray("tool_calls") {
                                 for (tc in msg.toolCalls) {
@@ -636,6 +707,32 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
                                     }
                                 }
                                 putJsonArray("required") { add(JsonPrimitive("action")) }
+                            }
+                        }
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        put("type", "function")
+                        putJsonObject("function") {
+                            put("name", "web_fetch")
+                            put(
+                                "description",
+                                "Fetch and extract clean text/Markdown content from a public HTTP or HTTPS web URL for summarization or exporting into workspace documents.",
+                            )
+                            putJsonObject("parameters") {
+                                put("type", "object")
+                                putJsonObject("properties") {
+                                    putJsonObject("url") {
+                                        put("type", "string")
+                                        put("description", "Public http:// or https:// web URL")
+                                    }
+                                    putJsonObject("max_chars") {
+                                        put("type", "integer")
+                                        put("description", "Optional character limit (default 18000)")
+                                    }
+                                }
+                                putJsonArray("required") { add(JsonPrimitive("url")) }
                             }
                         }
                     },

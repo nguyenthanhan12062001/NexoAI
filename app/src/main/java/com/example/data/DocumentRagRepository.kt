@@ -5,15 +5,19 @@ import com.example.data.db.DocumentChunkEntity
 import com.example.data.db.DocumentEntity
 import com.example.office.OfficeCliExecutor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import java.io.File
+import java.text.Normalizer
 import java.util.Locale
 import kotlin.math.ln
 
 /**
- * Local Document Parse Cache + Offline BM25 Chunk Retriever.
+ * Local Document Parse Cache + Offline Hybrid BM25 + Vietnamese-Folded Chunk Retriever.
  * Caches extracted document sections in SQLite keyed by (sizeBytes:lastModified)
- * so repeated reads are instant and long documents can be queried cleanly without re-parsing.
+ * so repeated reads are instant and queries work across accented & unaccented text.
  */
 class DocumentRagRepository(
     private val chunkDao: DocumentChunkDao,
@@ -50,6 +54,23 @@ class DocumentRagRepository(
     }
 
     /**
+     * Background pre-warming for an entire workspace so opening/asking about files is instant.
+     */
+    suspend fun prewarmWorkspace(docs: List<DocumentEntity>, maxDocs: Int = 15) = withContext(Dispatchers.IO) {
+        if (docs.isEmpty()) return@withContext
+        val semaphore = Semaphore(2)
+        coroutineScope {
+            docs.take(maxDocs).forEach { doc ->
+                launch {
+                    semaphore.withPermit {
+                        runCatching { ensureIndexed(doc) }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
      * Reads cached document markdown/text instantly if file signature hasn't changed,
      * otherwise indexes and returns the reconstructed content.
      */
@@ -71,7 +92,10 @@ class DocumentRagRepository(
     }
 
     /**
-     * Offline BM25 keyword retrieval across attached docs or entire workspace.
+     * Hybrid Local Search:
+     * 1) Exact lowercase BM25 score
+     * 2) Diacritic-folded Vietnamese/Unicode BM25 score (so "bao cao" matches "Báo cáo")
+     * 3) Multi-term co-occurrence + title/section match bonus
      */
     suspend fun searchTopChunks(
         workspaceId: String,
@@ -86,32 +110,75 @@ class DocumentRagRepository(
         }
         if (pool.isEmpty()) return@withContext emptyList()
 
-        val terms = tokenizeQuery(query)
-        if (terms.isEmpty()) return@withContext pool.take(topK).map { it to 1.0 }
+        val rawTerms = tokenizeQuery(query)
+        val foldedTerms = tokenizeQuery(foldDiacritics(query))
+        if (rawTerms.isEmpty() && foldedTerms.isEmpty()) return@withContext pool.take(topK).map { it to 1.0 }
 
         val n = pool.size.toDouble()
         val avgLen = pool.map { it.content.length.toDouble() }.average().coerceAtLeast(100.0)
         val k1 = 1.5
         val b = 0.75
 
-        val df = HashMap<String, Int>()
-        val lowerPool = pool.map { it to it.content.lowercase(Locale.ROOT) }
-        for (term in terms) {
-            df[term] = lowerPool.count { (_, txt) -> txt.contains(term) }
+        data class PreparedChunk(
+            val chunk: DocumentChunkEntity,
+            val lowerText: String,
+            val foldedText: String,
+            val metaFolded: String,
+        )
+
+        val prepared = pool.map { c ->
+            PreparedChunk(
+                chunk = c,
+                lowerText = c.content.lowercase(Locale.ROOT),
+                foldedText = foldDiacritics(c.content),
+                metaFolded = foldDiacritics("${c.fileName} ${c.sectionLabel}"),
+            )
         }
 
-        lowerPool.mapNotNull { (chunk, txt) ->
+        val dfExact = HashMap<String, Int>()
+        for (t in rawTerms) dfExact[t] = prepared.count { it.lowerText.contains(t) }
+
+        val dfFolded = HashMap<String, Int>()
+        for (t in foldedTerms) dfFolded[t] = prepared.count { it.foldedText.contains(t) }
+
+        val termPairs = rawTerms.zip(foldedTerms.ifEmpty { rawTerms })
+
+        prepared.mapNotNull { item ->
             var score = 0.0
-            val dl = txt.length.toDouble()
-            for (term in terms) {
-                val tf = countOccurrences(txt, term).toDouble()
-                if (tf <= 0.0) continue
-                val docFreq = (df[term] ?: 0).toDouble()
-                val idf = ln((n - docFreq + 0.5) / (docFreq + 0.5) + 1.0)
-                val denom = tf + k1 * (1.0 - b + b * (dl / avgLen))
-                score += idf * ((tf * (k1 + 1.0)) / denom)
+            val dl = item.lowerText.length.toDouble()
+            var matchedTerms = 0
+
+            for (i in foldedTerms.indices) {
+                val fTerm = foldedTerms[i]
+                val rTerm = termPairs.getOrNull(i)?.first ?: fTerm
+
+                val tfExact = countOccurrences(item.lowerText, rTerm).toDouble()
+                val tfFolded = countOccurrences(item.foldedText, fTerm).toDouble()
+                if (tfExact <= 0.0 && tfFolded <= 0.0 && !item.metaFolded.contains(fTerm)) continue
+
+                matchedTerms++
+                if (tfExact > 0.0) {
+                    val docFreq = (dfExact[rTerm] ?: 0).toDouble()
+                    val idf = ln((n - docFreq + 0.5) / (docFreq + 0.5) + 1.0)
+                    val denom = tfExact + k1 * (1.0 - b + b * (dl / avgLen))
+                    score += idf * ((tfExact * (k1 + 1.0)) / denom) * 1.15
+                }
+                if (tfFolded > 0.0) {
+                    val docFreq = (dfFolded[fTerm] ?: 0).toDouble()
+                    val idf = ln((n - docFreq + 0.5) / (docFreq + 0.5) + 1.0)
+                    val denom = tfFolded + k1 * (1.0 - b + b * (dl / avgLen))
+                    score += idf * ((tfFolded * (k1 + 1.0)) / denom) * 0.85
+                }
+                if (item.metaFolded.contains(fTerm)) {
+                    score += 0.9
+                }
             }
-            if (score > 0.0) chunk to score else null
+
+            if (matchedTerms >= 2 && foldedTerms.size >= 2) {
+                score *= (1.0 + 0.12 * matchedTerms.coerceAtMost(5))
+            }
+
+            if (score > 0.0) item.chunk to score else null
         }
             .sortedByDescending { it.second }
             .take(topK)
@@ -162,6 +229,12 @@ class DocumentRagRepository(
         return chunks
     }
 
+    private fun foldDiacritics(input: String): String {
+        val decomposed = Normalizer.normalize(input.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+        return DIACRITIC_REGEX.replace(decomposed, "")
+            .replace('đ', 'd')
+    }
+
     private fun tokenizeQuery(query: String): List<String> = query
         .lowercase(Locale.ROOT)
         .split(Regex("""[^\p{L}\p{N}]+"""))
@@ -178,5 +251,9 @@ class DocumentRagRepository(
             idx += needle.length
         }
         return count
+    }
+
+    companion object {
+        private val DIACRITIC_REGEX = Regex("""\p{InCombiningDiacriticalMarks}+""")
     }
 }

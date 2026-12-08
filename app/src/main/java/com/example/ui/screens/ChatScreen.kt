@@ -1,7 +1,12 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.speech.RecognizerIntent
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -51,16 +56,19 @@ import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloseFullscreen
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Workspaces
@@ -102,7 +110,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -154,10 +165,14 @@ fun ChatScreen(
     chatBackgroundImagePath: String = "",
     chatBackgroundOpacity: Float = 0.42f,
     queuedMessages: List<QueuedPrompt> = emptyList(),
+    pendingComposerText: String? = null,
+    onConsumePendingComposerText: () -> Unit = {},
     onSelectSession: (String) -> Unit,
     onNewChat: () -> Unit,
     onDeleteSession: (String) -> Unit,
     onSendMessage: (String) -> Unit,
+    onEditAndResend: (ChatMessageEntity, String) -> Unit = { _, _ -> },
+    onRegenerateMessage: (ChatMessageEntity) -> Unit = {},
     onStopGeneration: () -> Unit,
     onRemoveQueued: (String) -> Unit = {},
     onPromoteQueued: (String) -> Unit = {},
@@ -178,12 +193,35 @@ fun ChatScreen(
     val colors = LocalNexoColors.current
     val strings = LocalAppStrings.current
     val chatTypo = LocalChatTypography.current
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var inputText by rememberSaveable { mutableStateOf("") }
     var showExpandedEditor by rememberSaveable { mutableStateOf(false) }
+    var editingMessage by remember { mutableStateOf<ChatMessageEntity?>(null) }
     val listState = rememberLazyListState()
     val json = remember { Json { ignoreUnknownKeys = true } }
+
+    LaunchedEffect(pendingComposerText) {
+        if (!pendingComposerText.isNullOrBlank()) {
+            editingMessage = null
+            inputText = pendingComposerText
+            onConsumePendingComposerText()
+        }
+    }
+
+    val voiceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val spoken = matches?.firstOrNull()?.trim().orEmpty()
+            if (spoken.isNotBlank()) {
+                inputText = if (inputText.isBlank()) spoken else "${inputText.trimEnd()} $spoken"
+            }
+        }
+    }
 
     val attachFilesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
@@ -649,8 +687,8 @@ fun ChatScreen(
                         itemsIndexed(messages, key = { _, m -> m.id }) { idx, msg ->
                             when (msg.role) {
                                 "user" -> {
-                                    Box(
-                                        contentAlignment = Alignment.CenterEnd,
+                                    Column(
+                                        horizontalAlignment = Alignment.End,
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
                                         Box(
@@ -669,6 +707,32 @@ fun ChatScreen(
                                                 ),
                                                 color = Color.White,
                                             )
+                                        }
+                                        if (!streamState.isRunning) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier
+                                                    .padding(top = 3.dp)
+                                                    .clip(CircleShape)
+                                                    .clickable {
+                                                        editingMessage = msg
+                                                        inputText = msg.content
+                                                    }
+                                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Edit,
+                                                    contentDescription = strings.editPromptLabel,
+                                                    tint = colors.textSecondary,
+                                                    modifier = Modifier.size(13.dp),
+                                                )
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(
+                                                    text = strings.editPromptLabel,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = colors.textSecondary,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -725,7 +789,10 @@ fun ChatScreen(
                                                     ),
                                             ) {
                                                 Column(modifier = Modifier.padding(14.dp)) {
-                                                    MarkdownText(markdown = msg.content)
+                                                    MarkdownText(
+                                                        markdown = msg.content,
+                                                        onCitationClick = onOpenFileByName,
+                                                    )
                                                     if (msg.isError) {
                                                         Spacer(Modifier.height(10.dp))
                                                         OutlinedButton(onClick = onOpenModelPicker) {
@@ -734,6 +801,56 @@ fun ChatScreen(
                                                             Text(strings.switchModelRetry)
                                                         }
                                                     }
+                                                }
+                                            }
+                                        }
+                                        if (!streamState.isRunning && msg.content.isNotBlank() && toolCalls.isEmpty()) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier
+                                                        .clip(CircleShape)
+                                                        .clickable {
+                                                            clipboard.setText(AnnotatedString(msg.content))
+                                                            Toast.makeText(context, strings.copiedToast, Toast.LENGTH_SHORT).show()
+                                                        }
+                                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.ContentCopy,
+                                                        contentDescription = strings.copyLabel,
+                                                        tint = colors.textSecondary,
+                                                        modifier = Modifier.size(14.dp),
+                                                    )
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text(
+                                                        text = strings.copyLabel,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = colors.textSecondary,
+                                                    )
+                                                }
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier
+                                                        .clip(CircleShape)
+                                                        .clickable { onRegenerateMessage(msg) }
+                                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Refresh,
+                                                        contentDescription = strings.regenerateLabel,
+                                                        tint = colors.accentSecondary,
+                                                        modifier = Modifier.size(14.dp),
+                                                    )
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text(
+                                                        text = strings.regenerateLabel,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = colors.accentSecondary,
+                                                    )
                                                 }
                                             }
                                         }
@@ -874,6 +991,120 @@ fun ChatScreen(
             }
 
             val isSending = streamState.isRunning
+
+            val slashCommands = remember(strings.langCode) { slashCommandPresets(strings.langCode) }
+            val matchingSlashCommands = remember(inputText, slashCommands, editingMessage) {
+                if (editingMessage != null || !inputText.startsWith("/") || inputText.contains('\n')) {
+                    emptyList()
+                } else {
+                    val needle = inputText.trim().lowercase()
+                    slashCommands.filter { it.trigger.startsWith(needle) }
+                }
+            }
+
+            // Editing Message Banner
+            AnimatedVisibility(visible = editingMessage != null) {
+                editingMessage?.let { target ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .padding(top = 6.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(colors.accentPrimary.copy(alpha = 0.14f))
+                            .border(1.dp, colors.accentSecondary.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = null,
+                            tint = colors.accentSecondary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = strings.editingBannerLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.accentSecondary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = target.content,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                editingMessage = null
+                                inputText = ""
+                            },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = strings.cancelLabel,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Slash Command Popup
+            AnimatedVisibility(visible = matchingSlashCommands.isNotEmpty()) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(top = 6.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(colors.surfaceElevated)
+                        .border(1.dp, colors.border, RoundedCornerShape(16.dp))
+                        .padding(10.dp)
+                        .testTag("chat_slash_popup"),
+                ) {
+                    Text(
+                        text = strings.slashCommandsTitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textSecondary,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                    matchingSlashCommands.forEach { preset ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { inputText = preset.template }
+                                .padding(horizontal = 8.dp, vertical = 7.dp),
+                        ) {
+                            Text(
+                                text = preset.trigger,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.accentSecondary,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = preset.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
 
             // Queued Messages Tray above composer
             AnimatedVisibility(visible = queuedMessages.isNotEmpty()) {
@@ -1025,6 +1256,17 @@ fun ChatScreen(
                 }
             }
 
+            fun dispatchComposerText(text: String) {
+                val targetEdit = editingMessage
+                editingMessage = null
+                inputText = ""
+                if (targetEdit != null) {
+                    onEditAndResend(targetEdit, text)
+                } else {
+                    onSendMessage(text)
+                }
+            }
+
             // Expandable Composer Bar (jumps above keyboard cleanly via .imePadding())
             Box(
                 modifier = Modifier
@@ -1069,6 +1311,8 @@ fun ChatScreen(
                                     lineHeight = (22.5f * chatTypo.fontScale).sp,
                                 ),
                                 color = colors.textSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         BasicTextField(
@@ -1086,6 +1330,38 @@ fun ChatScreen(
                                 .fillMaxWidth()
                                 .testTag("chat_input_field"),
                         )
+                    }
+
+                    if (inputText.isEmpty()) {
+                        IconButton(
+                            onClick = {
+                                val localeTag = when (strings.langCode) {
+                                    "en" -> "en-US"
+                                    "id" -> "id-ID"
+                                    else -> "vi-VN"
+                                }
+                                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+                                    putExtra(RecognizerIntent.EXTRA_PROMPT, strings.voiceInputLabel)
+                                }
+                                try {
+                                    voiceLauncher.launch(intent)
+                                } catch (_: ActivityNotFoundException) {
+                                    Toast.makeText(context, strings.voiceUnavailableToast, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier
+                                .size(40.dp)
+                                .testTag("chat_voice_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Mic,
+                                contentDescription = strings.voiceInputLabel,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                     }
 
                     IconButton(
@@ -1111,11 +1387,7 @@ fun ChatScreen(
                                 .size(44.dp)
                                 .clip(CircleShape)
                                 .background(colors.accentBrush)
-                                .clickable {
-                                    val msg = inputText
-                                    inputText = ""
-                                    onSendMessage(msg)
-                                }
+                                .clickable { dispatchComposerText(inputText) }
                                 .testTag("chat_queue_button"),
                         ) {
                             Icon(
@@ -1153,11 +1425,7 @@ fun ChatScreen(
                                 .size(44.dp)
                                 .clip(CircleShape)
                                 .background(if (canSend) colors.accentBrush else Brush.linearGradient(listOf(colors.surfaceElevated, colors.surfaceElevated)))
-                                .clickable(enabled = canSend) {
-                                    val msg = inputText
-                                    inputText = ""
-                                    onSendMessage(msg)
-                                }
+                                .clickable(enabled = canSend) { dispatchComposerText(inputText) }
                                 .testTag("chat_send_button"),
                         ) {
                             Icon(
@@ -1181,15 +1449,50 @@ fun ChatScreen(
             onSendOrQueue = {
                 if (inputText.isNotBlank()) {
                     val msg = inputText
+                    val targetEdit = editingMessage
+                    editingMessage = null
                     inputText = ""
                     showExpandedEditor = false
-                    onSendMessage(msg)
+                    if (targetEdit != null) onEditAndResend(targetEdit, msg) else onSendMessage(msg)
                 }
             },
             onStopGeneration = onStopGeneration,
             onDismiss = { showExpandedEditor = false },
         )
     }
+}
+
+private data class SlashCommandPreset(
+    val trigger: String,
+    val description: String,
+    val template: String,
+)
+
+private fun slashCommandPresets(langCode: String): List<SlashCommandPreset> = when (langCode) {
+    "en" -> listOf(
+        SlashCommandPreset("/summarize", "Summarize attached or workspace documents", "Summarize key points, action items, and takeaways from the current documents cleanly."),
+        SlashCommandPreset("/a4", "Format existing file in-place for A4 print", "Format the existing file in the workspace directly in-place for A4 printing (standard margins, clean tables, no duplicate file)."),
+        SlashCommandPreset("/analyze", "Deep KPI & table comparison analysis", "Analyze all metrics, trends, and risks across these documents in a comparison table."),
+        SlashCommandPreset("/docx", "Draft & export a structured Word report", "Draft a clean professional report and save it as a DOCX file in the workspace."),
+        SlashCommandPreset("/excel", "Extract metrics into an Excel table", "Extract numeric data and build an Excel XLSX spreadsheet with formulas."),
+        SlashCommandPreset("/web", "Fetch & summarize a webpage link to file", "Fetch and summarize the content from this webpage into a workspace DOCX file: https://"),
+    )
+    "id" -> listOf(
+        SlashCommandPreset("/ringkas", "Ringkas dokumen terlampir dengan rapi", "Ringkas poin utama, temuan penting, dan tindak lanjut dari dokumen saat ini."),
+        SlashCommandPreset("/a4", "Format file yang ada langsung ke A4", "Format file yang sudah ada di workspace langsung untuk cetak A4 (margin rapi, tanpa membuat file salinan baru)."),
+        SlashCommandPreset("/analisis", "Analisis angka & buat tabel perbandingan", "Analisis data angka, tren, dan risiko utama dari dokumen lalu tampilkan dalam tabel."),
+        SlashCommandPreset("/docx", "Buat laporan lengkap berformat DOCX", "Susun laporan terstruktur dan simpan sebagai file DOCX di workspace."),
+        SlashCommandPreset("/excel", "Ekstrak data ke spreadsheet XLSX", "Ekstrak data tabel ke file Excel XLSX dengan rumus."),
+        SlashCommandPreset("/web", "Ambil & rangkum isi halaman web", "Baca dan rangkum isi halaman web berikut lalu simpan ke file DOCX: https://"),
+    )
+    else -> listOf(
+        SlashCommandPreset("/tomtat", "Tóm tắt trọng tâm & đầu việc từ tài liệu", "Hãy tóm tắt đầy đủ các ý chính, số liệu nổi bật và việc cần làm từ tài liệu hiện tại."),
+        SlashCommandPreset("/a4", "Căn chỉnh file hiện có để in A4 (sửa trực tiếp)", "Hãy định dạng trực tiếp file hiện có trong workspace sao cho đẹp để in A4 (lề chuẩn, bảng vừa trang, không tạo file bản sao mới)."),
+        SlashCommandPreset("/phantich", "Phân tích số liệu & lập bảng so sánh", "Phân tích chi tiết các chỉ số, xu hướng và điểm bất thường trong tài liệu, trình bày kèm bảng."),
+        SlashCommandPreset("/baocao", "Soạn báo cáo hoàn chỉnh xuất file DOCX", "Soạn thảo báo cáo tổng hợp chuyên nghiệp theo mẫu chuẩn và lưu thành file DOCX trong workspace."),
+        SlashCommandPreset("/excel", "Trích xuất dữ liệu & công thức ra XLSX", "Trích xuất bảng số liệu từ tài liệu và tạo file Excel XLSX có công thức tổng hợp."),
+        SlashCommandPreset("/web", "Đọc link web & tổng hợp vào file", "Hãy truy cập đường dẫn web sau, tổng hợp chi tiết nội dung và lưu thành file DOCX trong workspace: https://"),
+    )
 }
 
 @Composable

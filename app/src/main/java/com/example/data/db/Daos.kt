@@ -97,6 +97,9 @@ interface ChatDao {
 
     @Query("DELETE FROM chat_messages WHERE sessionId = :sessionId")
     suspend fun deleteMessagesForSession(sessionId: String)
+
+    @Query("DELETE FROM chat_messages WHERE sessionId = :sessionId AND createdAt >= :fromCreatedAt")
+    suspend fun deleteMessagesFrom(sessionId: String, fromCreatedAt: Long)
 }
 
 @Dao
@@ -106,6 +109,12 @@ interface MemoryDao {
 
     @Query("SELECT * FROM memory_notes WHERE scope = 'global' OR (scope = 'workspace' AND workspaceId = :workspaceId) ORDER BY importance DESC, updatedAt DESC")
     suspend fun getRelevantForWorkspace(workspaceId: String): List<MemoryNoteEntity>
+
+    @Query("SELECT * FROM memory_notes WHERE scope = 'style' ORDER BY importance DESC, updatedAt DESC LIMIT :limit")
+    suspend fun getStyleNotes(limit: Int = 12): List<MemoryNoteEntity>
+
+    @Query("SELECT * FROM memory_notes WHERE scope = 'style' AND LOWER(topic) = LOWER(:topic) LIMIT 1")
+    suspend fun getStyleByTopic(topic: String): MemoryNoteEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(note: MemoryNoteEntity)

@@ -1,6 +1,8 @@
 package com.example
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -8,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -65,12 +68,17 @@ import com.example.ui.viewmodel.MainViewModel
 import com.example.ui.viewmodel.UpdateUiState
 
 class MainActivity : ComponentActivity() {
+    private val mainVm: MainViewModel by viewModels()
+
     @OptIn(ExperimentalLayoutApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) {
+            dispatchIncomingShareIntent(intent)
+        }
         setContent {
-            val vm: MainViewModel = viewModel()
+            val vm = mainVm
             val settings by vm.settings.collectAsStateWithLifecycle()
             val workspaces by vm.workspaces.collectAsStateWithLifecycle()
             val activeWorkspace by vm.activeWorkspace.collectAsStateWithLifecycle()
@@ -96,6 +104,7 @@ class MainActivity : ComponentActivity() {
             val updateState by vm.updateState.collectAsStateWithLifecycle()
             val showOnboarding by vm.showOnboarding.collectAsStateWithLifecycle()
             val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
+            val pendingSharedComposerText by vm.pendingSharedComposerText.collectAsStateWithLifecycle()
 
             var isChatDrawerOpen by remember { mutableStateOf(false) }
             val isImeVisible = WindowInsets.isImeVisible
@@ -174,7 +183,10 @@ class MainActivity : ComponentActivity() {
                                         onOpenWorkspaceSheet = { vm.openWorkspaceSheet(true) },
                                         onCheckUpdates = { vm.checkForUpdates(manual = true) },
                                         onReplayOnboarding = vm::replayOnboarding,
-                                        onSaveProviderCredentials = vm::saveProviderCredentials,
+                                         onSaveProviderCredentials = vm::saveProviderCredentials,
+                                         onSelectAiStylePreset = vm::setAiStylePreset,
+                                         onSaveCustomInstructions = vm::setCustomInstructions,
+                                         onToggleAdaptiveLearning = vm::setAdaptiveLearningEnabled,
                                         onWipeAllData = vm::wipeAllLocalData,
                                     )
                                 }
@@ -223,10 +235,14 @@ class MainActivity : ComponentActivity() {
                                                 chatBackgroundImagePath = settings.chatBackgroundImagePath,
                                                 chatBackgroundOpacity = settings.chatBackgroundOpacity,
                                                 queuedMessages = messageQueue.filter { it.workspaceId == activeWorkspace?.id },
+                                                pendingComposerText = pendingSharedComposerText,
+                                                onConsumePendingComposerText = vm::consumePendingComposerText,
                                                 onSelectSession = vm::selectSession,
                                                 onNewChat = vm::startNewChat,
                                                 onDeleteSession = vm::deleteSession,
                                                 onSendMessage = vm::sendMessage,
+                                                onEditAndResend = vm::editAndResendMessage,
+                                                onRegenerateMessage = vm::regenerateAssistantMessage,
                                                 onStopGeneration = vm::stopGeneration,
                                                 onRemoveQueued = vm::removeQueuedPrompt,
                                                 onPromoteQueued = vm::promoteQueuedPrompt,
@@ -452,6 +468,43 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        dispatchIncomingShareIntent(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun dispatchIncomingShareIntent(intent: Intent?) {
+        intent ?: return
+        val action = intent.action ?: return
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+
+        val uris = mutableListOf<Uri>()
+        when (action) {
+            Intent.ACTION_SEND -> {
+                val singleUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (singleUri != null) uris.add(singleUri)
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (!list.isNullOrEmpty()) uris.addAll(list)
+            }
+        }
+        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+        if (uris.isNotEmpty() || !sharedText.isNullOrBlank()) {
+            mainVm.handleIncomingShare(uris, sharedText)
         }
     }
 }

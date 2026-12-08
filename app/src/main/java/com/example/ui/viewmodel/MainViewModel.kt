@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.NexoApp
 import com.example.agent.StreamingTurnState
 import com.example.data.AccentPreset
+import com.example.data.AiStylePreset
 import com.example.data.AppFontFamilyOption
 import com.example.data.AppSettings
 import com.example.data.ChatBackgroundPreset
@@ -24,6 +25,8 @@ import com.example.llm.CatalogModel
 import com.example.llm.KiloCatalogService
 import com.example.office.OfficeCliExecutor
 import com.example.office.PdfEngine
+import com.example.office.PptxProEngine
+import com.example.office.SlidePreviewCard
 import com.example.ui.i18n.appStringsFor
 import com.example.update.DownloadProgress
 import com.example.update.StableReleaseInfo
@@ -70,6 +73,9 @@ data class DocumentPreviewState(
     val isLoading: Boolean = true,
     val textContent: String = "",
     val pdfPages: List<Bitmap> = emptyList(),
+    val slideCards: List<SlidePreviewCard> = emptyList(),
+    val initialPage: Int = 1,
+    val sheetFilter: String? = null,
     val error: String? = null,
 )
 
@@ -202,6 +208,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _messageQueue = MutableStateFlow<List<QueuedPrompt>>(emptyList())
     val messageQueue: StateFlow<List<QueuedPrompt>> = _messageQueue.asStateFlow()
 
+    private val _pendingSharedComposerText = MutableStateFlow<String?>(null)
+    val pendingSharedComposerText: StateFlow<String?> = _pendingSharedComposerText.asStateFlow()
+
     private var activeTurnJob: Job? = null
     private var updateDownloadJob: Job? = null
     private var stoppedByUser = false
@@ -211,10 +220,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val def = workspaceRepo.ensureDefaultWorkspace()
             val cur = settingsRepo.getSnapshot()
             val all = workspaces.value
-            if (all.isNotEmpty() && all.none { it.id == cur.activeWorkspaceId }) {
+            val resolvedWsId = if (all.isNotEmpty() && all.none { it.id == cur.activeWorkspaceId }) {
                 settingsRepo.setActiveWorkspace(def.id)
+                def.id
+            } else {
+                cur.activeWorkspaceId
             }
-            workspaceRepo.syncWorkspaceFiles(cur.activeWorkspaceId)
+            val syncedDocs = workspaceRepo.syncWorkspaceFiles(resolvedWsId)
+            launch(Dispatchers.IO) { runCatching { ragRepo.prewarmWorkspace(syncedDocs) } }
             refreshModels(force = false)
 
             delay(1500)
@@ -378,7 +391,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             activeTurnJob?.cancel()
             settingsRepo.setActiveWorkspace(workspaceId)
-            workspaceRepo.syncWorkspaceFiles(workspaceId)
+            val syncedDocs = workspaceRepo.syncWorkspaceFiles(workspaceId)
+            launch(Dispatchers.IO) { runCatching { ragRepo.prewarmWorkspace(syncedDocs) } }
             _activeSessionId.value = null
             _selectedDocIds.value = emptySet()
             _showWorkspaceSheet.value = false
@@ -422,9 +436,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _statusToast.value = "Cannot read selected files"
                 return@launch
             }
-            imported.take(3).forEach { doc ->
-                launch(Dispatchers.IO) { runCatching { ragRepo.ensureIndexed(doc) } }
-            }
+            launch(Dispatchers.IO) { runCatching { ragRepo.prewarmWorkspace(imported) } }
             openNewChatWithDocsInternal(ws, imported)
         }
     }
@@ -659,6 +671,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _statusToast.value = appStringsFor(settings.value.appLanguage).stoppedGenerationToast
     }
 
+    fun editAndResendMessage(userMessage: ChatMessageEntity, updatedText: String) {
+        val clean = updatedText.trim()
+        if (clean.isBlank()) return
+        viewModelScope.launch {
+            activeTurnJob?.cancel()
+            agentEngine.cancelImmediately()
+            chatRepo.deleteMessagesFrom(userMessage.sessionId, userMessage.createdAt)
+            launchChatTurn(clean, targetSessionIdOverride = userMessage.sessionId)
+        }
+    }
+
+    fun regenerateAssistantMessage(assistantMessage: ChatMessageEntity) {
+        viewModelScope.launch {
+            val session = chatRepo.getSession(assistantMessage.sessionId) ?: return@launch
+            val msgs = chatRepo.getMessages(session.id)
+            val prevUser = msgs.lastOrNull { it.role == "user" && it.createdAt < assistantMessage.createdAt }
+                ?: return@launch
+            activeTurnJob?.cancel()
+            agentEngine.cancelImmediately()
+            chatRepo.deleteMessagesFrom(session.id, prevUser.createdAt + 1)
+
+            stoppedByUser = false
+            activeTurnJob = viewModelScope.launch {
+                val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+                val docIds = chatRepo.decodeAttachedDocIds(session.attachedDocIdsJson)
+                val attached = workspaceRepo.getDocumentsByIds(docIds)
+                agentEngine.runTurn(
+                    sessionId = session.id,
+                    userText = prevUser.content,
+                    workspace = ws,
+                    attachedDocs = attached,
+                    appendUserMessage = false,
+                )
+            }
+        }
+    }
+
+    fun consumePendingComposerText() {
+        _pendingSharedComposerText.value = null
+    }
+
+    fun handleIncomingShare(uris: List<Uri>, sharedText: String?) {
+        viewModelScope.launch {
+            val strings = appStringsFor(settings.value.appLanguage)
+            val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+            _showSettings.value = false
+            _activeTab.value = MainTab.CHAT
+
+            if (uris.isNotEmpty()) {
+                val imported = workspaceRepo.importUris(ws.id, uris)
+                if (imported.isNotEmpty()) {
+                    launch(Dispatchers.IO) { runCatching { ragRepo.prewarmWorkspace(imported) } }
+                    openNewChatWithDocsInternal(ws, imported)
+                    _statusToast.value = strings.sharedFilesImportedToast(imported.size)
+                }
+            }
+
+            val text = sharedText?.trim().orEmpty()
+            if (text.isNotEmpty()) {
+                val isUrlOnly = text.startsWith("http://", true) || text.startsWith("https://", true)
+                val formatted = if (isUrlOnly && !text.contains('\n')) {
+                    when (strings.langCode) {
+                        "en" -> "Read and summarize this webpage cleanly:\n$text"
+                        "id" -> "Baca dan rangkum halaman web ini:\n$text"
+                        else -> "Hãy đọc và tổng hợp chi tiết nội dung trang web này:\n$text"
+                    }
+                } else {
+                    text
+                }
+                _pendingSharedComposerText.value = formatted
+                if (uris.isEmpty()) {
+                    _statusToast.value = strings.sharedTextReadyToast
+                }
+            }
+        }
+    }
+
     fun selectModel(providerId: String, modelId: String) {
         viewModelScope.launch {
             settingsRepo.setActiveModel(providerId, modelId)
@@ -674,17 +763,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Preview & Sharing
     // -------------------------------------------------------------------------
 
-    fun openDocumentPreview(doc: DocumentEntity) {
-        _previewState.value = DocumentPreviewState(document = doc, isLoading = true)
+    fun openDocumentPreview(
+        doc: DocumentEntity,
+        initialPage: Int = 1,
+        sheetFilter: String? = null,
+    ) {
+        val targetPage = initialPage.coerceAtLeast(1)
+        _previewState.value = DocumentPreviewState(
+            document = doc,
+            isLoading = true,
+            initialPage = targetPage,
+            sheetFilter = sheetFilter,
+        )
         viewModelScope.launch {
             val file = workspaceRepo.resolveDocumentFile(doc)
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     val wsDir = workspaceRepo.workspaceDir(doc.workspaceId)
                     if (doc.extension.equals("pdf", true)) {
-                        val pages = PdfEngine.renderPreviewPages(file, maxPages = 10, targetWidthPx = 1080)
-                        val text = PdfEngine.readPages(app, file, 1, 5)
-                        DocumentPreviewState(doc, isLoading = false, textContent = text, pdfPages = pages)
+                        val pagesToRender = maxOf(10, targetPage + 2)
+                        val pages = PdfEngine.renderPreviewPages(file, maxPages = pagesToRender, targetWidthPx = 1080)
+                        val text = PdfEngine.readPages(app, file, 1, maxOf(5, targetPage))
+                        DocumentPreviewState(
+                            document = doc,
+                            isLoading = false,
+                            textContent = text,
+                            pdfPages = pages,
+                            initialPage = targetPage,
+                        )
+                    } else if (doc.extension.equals("pptx", true)) {
+                        val slides = PptxProEngine.parsePptxForPreview(file)
+                        val cliRes = cliExecutor.execute("office markdown \"${doc.fileName}\"", wsDir)
+                        val txt = if (cliRes.exitCode == 0) cliRes.stdout else cliRes.stderr
+                        DocumentPreviewState(
+                            document = doc,
+                            isLoading = false,
+                            textContent = txt,
+                            slideCards = slides,
+                        )
+                    } else if (!sheetFilter.isNullOrBlank() && (doc.extension.equals("xlsx", true) || doc.extension.equals("xlsm", true))) {
+                        val cliRes = cliExecutor.execute("office xlsx read \"${doc.fileName}\" --sheet \"${sheetFilter}\"", wsDir)
+                        val txt = if (cliRes.exitCode == 0) cliRes.stdout else cliRes.stderr
+                        DocumentPreviewState(
+                            document = doc,
+                            isLoading = false,
+                            textContent = txt,
+                            sheetFilter = sheetFilter,
+                        )
                     } else {
                         val cliRes = cliExecutor.execute("office markdown \"${doc.fileName}\"", wsDir)
                         val txt = if (cliRes.exitCode == 0) cliRes.stdout else cliRes.stderr
@@ -702,16 +827,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openFileByNameInActiveWorkspace(fileName: String) {
+    fun openFileByNameInActiveWorkspace(rawTarget: String) {
+        val clean = rawTarget.trim()
+        val (fileName, initialPage, sheetName) = when {
+            clean.contains("#p", ignoreCase = true) -> {
+                val idx = clean.indexOf("#p", ignoreCase = true)
+                val name = clean.substring(0, idx).trim()
+                val page = clean.substring(idx + 2).takeWhile { it.isDigit() }.toIntOrNull() ?: 1
+                Triple(name, page, null)
+            }
+            clean.contains('!') -> {
+                val idx = clean.indexOf('!')
+                val name = clean.substring(0, idx).trim()
+                val sheet = clean.substring(idx + 1).trim().takeIf { it.isNotBlank() }
+                Triple(name, 1, sheet)
+            }
+            else -> Triple(clean, 1, null)
+        }
+
         val doc = documents.value.firstOrNull { it.fileName.equals(fileName, ignoreCase = true) }
         if (doc != null) {
-            openDocumentPreview(doc)
+            openDocumentPreview(doc, initialPage = initialPage, sheetFilter = sheetName)
         } else {
             viewModelScope.launch {
                 val ws = activeWorkspace.value ?: return@launch
                 workspaceRepo.syncWorkspaceFiles(ws.id)
                 val synced = documents.value.firstOrNull { it.fileName.equals(fileName, ignoreCase = true) }
-                if (synced != null) openDocumentPreview(synced)
+                if (synced != null) openDocumentPreview(synced, initialPage = initialPage, sheetFilter = sheetName)
                 else _statusToast.value = fileName
             }
         }
@@ -762,6 +904,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setResponseLanguage(lang: String) = viewModelScope.launch { settingsRepo.setResponseLanguage(lang) }
     fun setAppLanguage(langCode: String) = viewModelScope.launch { settingsRepo.setAppLanguage(langCode, syncResponseLanguage = true) }
     fun setFastMode(enabled: Boolean) = viewModelScope.launch { settingsRepo.setFastModeEnabled(enabled) }
+    fun setAiStylePreset(preset: AiStylePreset) = viewModelScope.launch { settingsRepo.setAiStylePreset(preset) }
+    fun setCustomInstructions(text: String) = viewModelScope.launch { settingsRepo.setCustomInstructions(text) }
+    fun setAdaptiveLearningEnabled(enabled: Boolean) = viewModelScope.launch { settingsRepo.setAdaptiveLearningEnabled(enabled) }
 
     fun saveProviderCredentials(
         openCodeZenKey: String,

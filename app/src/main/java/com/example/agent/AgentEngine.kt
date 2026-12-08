@@ -1,5 +1,10 @@
 package com.example.agent
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
+import com.example.data.AiStylePreset
+import com.example.data.AppSettings
 import com.example.data.ChatRepository
 import com.example.data.DocumentRagRepository
 import com.example.data.MemoryRepository
@@ -13,23 +18,35 @@ import com.example.llm.FailoverStreamEvent
 import com.example.llm.FallbackManager
 import com.example.llm.LlmErrorKind
 import com.example.llm.LlmException
+import com.example.llm.LlmImageAttachment
 import com.example.llm.LlmMessage
 import com.example.llm.StreamEvent
 import com.example.llm.ToolCallData
 import com.example.office.CliResult
 import com.example.office.OfficeCliExecutor
+import com.example.office.PdfEngine
+import com.example.web.WebFetcher
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.File
 import java.util.UUID
 
 enum class ToolStepStatus {
@@ -71,6 +88,7 @@ class AgentEngine(
     private val officeCli: OfficeCliExecutor,
     private val memoryRepository: MemoryRepository,
     private val documentRagRepository: DocumentRagRepository,
+    private val webFetcher: WebFetcher,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -88,19 +106,23 @@ class AgentEngine(
         attachedDocs: List<DocumentEntity>,
         providerIdOverride: String? = null,
         modelIdOverride: String? = null,
+        appendUserMessage: Boolean = true,
+        isRetryOrEdit: Boolean = false,
     ) {
         val settings = settingsRepository.getSnapshot()
         val session = chatRepository.getSession(sessionId) ?: return
         val activeProvider = providerIdOverride ?: session.providerId.ifBlank { settings.activeProviderId }
         val activeModel = modelIdOverride ?: session.modelId.ifBlank { settings.activeModelId }
 
-        val userMsg = ChatMessageEntity(
-            id = UUID.randomUUID().toString(),
-            sessionId = sessionId,
-            role = "user",
-            content = userText.trim(),
-        )
-        chatRepository.upsertMessage(userMsg)
+        if (appendUserMessage) {
+            val userMsg = ChatMessageEntity(
+                id = UUID.randomUUID().toString(),
+                sessionId = sessionId,
+                role = "user",
+                content = userText.trim(),
+            )
+            chatRepository.upsertMessage(userMsg)
+        }
 
         // Auto-title first message cleanly
         val currentMsgs = chatRepository.getMessages(sessionId)
@@ -138,9 +160,11 @@ class AgentEngine(
                 workspaceDocs = workspaceDocs,
                 attachedDocs = attachedDocs,
                 userQuery = userText,
-                responseLanguage = settings.responseLanguage,
-                fastMode = settings.fastModeEnabled,
+                settings = settings,
             )
+            val visionAttachments = withContext(Dispatchers.IO) {
+                extractVisionAttachments(attachedDocs)
+            }
 
             val maxSteps = if (settings.fastModeEnabled) 6 else 10
             var step = 0
@@ -151,13 +175,30 @@ class AgentEngine(
                 step++
                 val dbMessages = chatRepository.getMessages(sessionId)
                 val lastUserIdx = dbMessages.indexOfLast { it.role == "user" }
+                val toolMessageIndices = dbMessages.mapIndexedNotNull { i, m -> if (m.role == "tool") i else null }
+                val keepToolFromIdx = toolMessageIndices.drop((toolMessageIndices.size - 2).coerceAtLeast(0)).firstOrNull() ?: Int.MAX_VALUE
+
                 val rawLlmMsgs = mutableListOf(LlmMessage(role = "system", content = STATIC_SYSTEM_PROMPT))
                 dbMessages.forEachIndexed { idx, msg ->
-                    val mapped = msg.toLlmMessage(json)
-                    if (idx == lastUserIdx && dynamicTurnContext.isNotBlank()) {
+                    val baseMapped = msg.toLlmMessage(json)
+                    val mapped = if (msg.role == "tool" && idx < keepToolFromIdx && baseMapped.content.length > 500) {
+                        val preview = baseMapped.content.lineSequence().firstOrNull().orEmpty().take(100)
+                        baseMapped.copy(
+                            content = "[Pruned older tool output (${baseMapped.toolName ?: "tool"}, ${baseMapped.content.length} chars): $preview...]",
+                        )
+                    } else {
+                        baseMapped
+                    }
+                    if (idx == lastUserIdx) {
+                        val contentWithCtx = if (dynamicTurnContext.isNotBlank()) {
+                            "$dynamicTurnContext\n\n[USER REQUEST]\n${mapped.content}"
+                        } else {
+                            mapped.content
+                        }
                         rawLlmMsgs.add(
                             mapped.copy(
-                                content = "$dynamicTurnContext\n\n[USER REQUEST]\n${mapped.content}",
+                                content = contentWithCtx,
+                                imageAttachments = visionAttachments,
                             ),
                         )
                     } else {
@@ -257,75 +298,140 @@ class AgentEngine(
                 )
 
                 if (effectiveToolCalls.isEmpty()) {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            val recent = chatRepository.getMessages(sessionId)
+                            memoryRepository.learnFromConversationAndSignals(
+                                workspaceId = workspace.id,
+                                recentMessages = recent,
+                                isRetryOrEdit = isRetryOrEdit,
+                                adaptiveEnabled = settings.adaptiveLearningEnabled,
+                            )
+                        }
+                    }
                     break
                 }
 
                 val workspaceDir = workspaceRepository.workspaceDir(workspace.id)
-                for (tc in effectiveToolCalls) {
-                    coroutineContext.ensureActive()
-                    val rawArgSummary = if (tc.name == "memory_tool") {
-                        extractMemorySummary(tc)
-                    } else {
-                        extractCommandArg(tc)
-                    }
-                    val humanTitle = describeToolAction(tc.name, rawArgSummary, settings.appLanguage)
-                    val stepId = tc.id.ifBlank { UUID.randomUUID().toString() }
+                val runInParallel = effectiveToolCalls.size > 1 && effectiveToolCalls.all { isReadOnlyToolCall(it) }
+                val stepMutex = Mutex()
 
-                    val runningStep = ToolStepProgress(
-                        id = stepId,
-                        toolName = tc.name,
-                        command = rawArgSummary,
-                        humanTitle = humanTitle,
-                        status = ToolStepStatus.RUNNING,
-                    )
-                    accumulatedSteps.add(runningStep)
+                if (runInParallel) {
+                    val preparedCalls = effectiveToolCalls.map { tc ->
+                        val summary = summarizeToolCallArg(tc)
+                        val humanTitle = describeToolAction(tc.name, summary, settings.appLanguage)
+                        val stepId = tc.id.ifBlank { UUID.randomUUID().toString() }
+                        val runningStep = ToolStepProgress(
+                            id = stepId,
+                            toolName = tc.name,
+                            command = summary,
+                            humanTitle = humanTitle,
+                            status = ToolStepStatus.RUNNING,
+                        )
+                        Triple(tc, summary, runningStep)
+                    }
+                    accumulatedSteps.addAll(preparedCalls.map { it.third })
                     _streamState.value = _streamState.value.copy(
-                        activeToolCommand = rawArgSummary,
-                        activeToolDescription = humanTitle,
+                        activeToolCommand = preparedCalls.first().second,
+                        activeToolDescription = preparedCalls.first().third.humanTitle,
                         toolSteps = accumulatedSteps.toList(),
                     )
 
-                    val (outputText, ok, touched) = if (tc.name == "memory_tool") {
-                        executeMemoryTool(tc, workspace.id)
-                    } else {
-                        val cliRes = if (tc.name == "office_cli" && rawArgSummary.isNotBlank()) {
-                            officeCli.execute(rawArgSummary, workspaceDir)
-                        } else {
-                            CliResult(1, "", "Unsupported tool or empty command: ${tc.name}")
-                        }
-                        workspaceRepository.syncWorkspaceFiles(workspace.id, markNewAsAi = true)
-                        val text = buildString {
-                            if (cliRes.stdout.isNotBlank()) appendLine(cliRes.stdout)
-                            if (cliRes.stderr.isNotBlank()) appendLine("[stderr] ${cliRes.stderr}")
-                            if (cliRes.touchedFiles.isNotEmpty()) {
-                                appendLine("[files_touched] ${cliRes.touchedFiles.joinToString { it.name }}")
+                    val results = coroutineScope {
+                        preparedCalls.map { (tc, summary, runningStep) ->
+                            async(Dispatchers.IO) {
+                                val execRes = executeSingleTool(tc, summary, workspace.id, workspaceDir)
+                                stepMutex.withLock {
+                                    val idx = accumulatedSteps.indexOfLast { it.id == runningStep.id }
+                                    if (idx >= 0) {
+                                        accumulatedSteps[idx] = accumulatedSteps[idx].copy(
+                                            status = if (execRes.second) ToolStepStatus.DONE else ToolStepStatus.ERROR,
+                                            detail = execRes.first.lineSequence().firstOrNull().orEmpty().take(120),
+                                            touchedFiles = execRes.third,
+                                        )
+                                    }
+                                    _streamState.value = _streamState.value.copy(
+                                        toolSteps = accumulatedSteps.toList(),
+                                    )
+                                }
+                                Triple(tc, summary, execRes)
                             }
-                        }.trim().ifBlank { "Exit code: ${cliRes.exitCode}" }
-                        Triple(text, cliRes.exitCode == 0, cliRes.touchedFiles.map { it.name })
+                        }.awaitAll()
                     }
 
-                    val idx = accumulatedSteps.indexOfLast { it.id == stepId }
-                    if (idx >= 0) {
-                        accumulatedSteps[idx] = accumulatedSteps[idx].copy(
-                            status = if (ok) ToolStepStatus.DONE else ToolStepStatus.ERROR,
-                            detail = outputText.lineSequence().firstOrNull().orEmpty().take(120),
-                            touchedFiles = touched,
+                    if (results.any { it.third.third.isNotEmpty() }) {
+                        workspaceRepository.syncWorkspaceFiles(workspace.id, markNewAsAi = true)
+                    }
+                    results.forEach { (tc, summary, execRes) ->
+                        chatRepository.upsertMessage(
+                            ChatMessageEntity(
+                                id = UUID.randomUUID().toString(),
+                                sessionId = sessionId,
+                                role = "tool",
+                                content = execRes.first,
+                                toolCallId = tc.id,
+                                toolName = summary.ifBlank { tc.name },
+                            ),
                         )
                     }
-                    _streamState.value = _streamState.value.copy(
-                        toolSteps = accumulatedSteps.toList(),
-                    )
+                } else {
+                    var anyFileMutated = false
+                    for (tc in effectiveToolCalls) {
+                        coroutineContext.ensureActive()
+                        val rawArgSummary = summarizeToolCallArg(tc)
+                        val humanTitle = describeToolAction(tc.name, rawArgSummary, settings.appLanguage)
+                        val stepId = tc.id.ifBlank { UUID.randomUUID().toString() }
 
-                    val toolMsg = ChatMessageEntity(
-                        id = UUID.randomUUID().toString(),
-                        sessionId = sessionId,
-                        role = "tool",
-                        content = outputText,
-                        toolCallId = tc.id,
-                        toolName = rawArgSummary.ifBlank { tc.name },
-                    )
-                    chatRepository.upsertMessage(toolMsg)
+                        val runningStep = ToolStepProgress(
+                            id = stepId,
+                            toolName = tc.name,
+                            command = rawArgSummary,
+                            humanTitle = humanTitle,
+                            status = ToolStepStatus.RUNNING,
+                        )
+                        accumulatedSteps.add(runningStep)
+                        _streamState.value = _streamState.value.copy(
+                            activeToolCommand = rawArgSummary,
+                            activeToolDescription = humanTitle,
+                            toolSteps = accumulatedSteps.toList(),
+                        )
+
+                        val (outputText, ok, touched) = withContext(Dispatchers.IO) {
+                            executeSingleTool(tc, rawArgSummary, workspace.id, workspaceDir)
+                        }
+                        if (touched.isNotEmpty()) {
+                            anyFileMutated = true
+                            workspaceRepository.syncWorkspaceFiles(workspace.id, markNewAsAi = true)
+                        }
+
+                        val idx = accumulatedSteps.indexOfLast { it.id == stepId }
+                        if (idx >= 0) {
+                            accumulatedSteps[idx] = accumulatedSteps[idx].copy(
+                                status = if (ok) ToolStepStatus.DONE else ToolStepStatus.ERROR,
+                                detail = outputText.lineSequence().firstOrNull().orEmpty().take(120),
+                                touchedFiles = touched,
+                            )
+                        }
+                        _streamState.value = _streamState.value.copy(
+                            toolSteps = accumulatedSteps.toList(),
+                        )
+
+                        chatRepository.upsertMessage(
+                            ChatMessageEntity(
+                                id = UUID.randomUUID().toString(),
+                                sessionId = sessionId,
+                                role = "tool",
+                                content = outputText,
+                                toolCallId = tc.id,
+                                toolName = rawArgSummary.ifBlank { tc.name },
+                            ),
+                        )
+                    }
+                    if (!anyFileMutated && effectiveToolCalls.any { it.name == "office_cli" }) {
+                        workspaceRepository.syncWorkspaceFiles(workspace.id, markNewAsAi = true)
+                    }
                 }
+
                 _streamState.value = _streamState.value.copy(
                     activeToolCommand = null,
                     activeToolDescription = null,
@@ -384,18 +490,129 @@ class AgentEngine(
         }
     }
 
+    private suspend fun executeSingleTool(
+        tc: ToolCallData,
+        rawArgSummary: String,
+        workspaceId: String,
+        workspaceDir: File,
+    ): Triple<String, Boolean, List<String>> {
+        return when (tc.name) {
+            "memory_tool" -> executeMemoryTool(tc, workspaceId)
+            "web_fetch" -> executeWebFetchTool(tc)
+            "office_cli" -> {
+                val cliRes = if (rawArgSummary.isNotBlank()) {
+                    officeCli.execute(rawArgSummary, workspaceDir)
+                } else {
+                    CliResult(1, "", "Empty command for office_cli")
+                }
+                val text = buildString {
+                    if (cliRes.stdout.isNotBlank()) appendLine(cliRes.stdout)
+                    if (cliRes.stderr.isNotBlank()) appendLine("[stderr] ${cliRes.stderr}")
+                    if (cliRes.touchedFiles.isNotEmpty()) {
+                        appendLine("[files_touched] ${cliRes.touchedFiles.joinToString { it.name }}")
+                    }
+                }.trim().ifBlank { "Exit code: ${cliRes.exitCode}" }
+                Triple(text, cliRes.exitCode == 0, cliRes.touchedFiles.map { it.name })
+            }
+            else -> Triple("Unsupported tool: ${tc.name}", false, emptyList())
+        }
+    }
+
+    private suspend fun executeWebFetchTool(tc: ToolCallData): Triple<String, Boolean, List<String>> {
+        val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
+        val url = obj?.get("url")?.jsonPrimitive?.content?.trim()
+            ?: extractCommandArg(tc)
+        val maxChars = obj?.get("max_chars")?.jsonPrimitive?.intOrNull ?: 18_000
+        if (url.isBlank()) {
+            return Triple("Missing required 'url' argument for web_fetch.", false, emptyList())
+        }
+        val res = webFetcher.fetchUrl(url, maxChars = maxChars)
+        return res.fold(
+            onSuccess = { fetched ->
+                val out = buildString {
+                    appendLine("URL: ${fetched.finalUrl}")
+                    appendLine("Title: ${fetched.title}")
+                    if (!fetched.warning.isNullOrBlank()) {
+                        appendLine("Warning: ${fetched.warning}")
+                    }
+                    appendLine()
+                    appendLine(fetched.content)
+                }.trim()
+                Triple(out, true, emptyList())
+            },
+            onFailure = { err ->
+                Triple("web_fetch error: ${err.message ?: err::class.simpleName}", false, emptyList())
+            },
+        )
+    }
+
+    private fun isReadOnlyToolCall(tc: ToolCallData): Boolean = when (tc.name) {
+        "web_fetch" -> true
+        "memory_tool" -> {
+            val action = runCatching {
+                json.parseToJsonElement(tc.argumentsJson).jsonObject["action"]?.jsonPrimitive?.content?.lowercase()
+            }.getOrNull()
+            action == "search" || action == "list"
+        }
+        "office_cli" -> {
+            val tokens = OfficeCliExecutor.tokenize(extractCommandArg(tc))
+            val args = if (tokens.firstOrNull() in setOf("office", "office-oxide")) tokens.drop(1) else tokens
+            val sub = args.getOrNull(0)?.lowercase().orEmpty()
+            val sub2 = args.getOrNull(1)?.lowercase().orEmpty()
+            when (sub) {
+                "ls", "list", "info", "text", "read", "markdown", "md", "html", "ir", "search", "grep", "help", "compare", "diff" -> true
+                "xlsx" -> sub2 == "sheets" || sub2 == "read"
+                "pptx" -> sub2 == "slides" || sub2 == "read"
+                "pdf" -> sub2 == "info" || sub2 == "read" || sub2 == "search"
+                else -> false
+            }
+        }
+        else -> false
+    }
+
+    private fun summarizeToolCallArg(tc: ToolCallData): String = when (tc.name) {
+        "memory_tool" -> extractMemorySummary(tc)
+        "web_fetch" -> {
+            val url = runCatching {
+                json.parseToJsonElement(tc.argumentsJson).jsonObject["url"]?.jsonPrimitive?.content
+            }.getOrNull()
+            url?.trim().orEmpty().ifBlank { tc.argumentsJson.take(120) }
+        }
+        else -> extractCommandArg(tc)
+    }
+
     private suspend fun buildDynamicTurnContext(
         workspace: WorkspaceEntity,
         workspaceDocs: List<DocumentEntity>,
         attachedDocs: List<DocumentEntity>,
         userQuery: String,
-        responseLanguage: String,
-        fastMode: Boolean,
+        settings: AppSettings,
     ): String = buildString {
         appendLine("[NEXO_CONTEXT]")
-        appendLine("Response Language: $responseLanguage")
-        appendLine("Execution Mode: ${if (fastMode) "FAST (be concise, reuse pre-loaded context, minimize extra tool round-trips)" else "DEEP (verify edits thoroughly, exhaustive analysis)"}")
+        appendLine("Response Language: ${settings.responseLanguage}")
+        appendLine("Execution Mode: ${if (settings.fastModeEnabled) "FAST (be concise, reuse pre-loaded context, minimize extra tool round-trips)" else "DEEP (verify edits thoroughly, exhaustive analysis)"}")
         appendLine("Active Workspace: ${workspace.name} (id=${workspace.id})")
+
+        appendLine()
+        appendLine("[USER_PERSONA_AND_STYLE]")
+        val presetDirective = when (settings.aiStylePreset) {
+            AiStylePreset.ADAPTIVE -> "ADAPTIVE: Mirror the user's natural tone, formality, pronouns, and brevity organically like ChatGPT."
+            AiStylePreset.CONCISE -> "CONCISE: Keep answers crisp, direct, bullet-first; avoid fluff."
+            AiStylePreset.EXECUTIVE -> "EXECUTIVE: Polished, formal, executive/administrative register."
+            AiStylePreset.DETAILED -> "DETAILED: Thorough step-by-step explanations with helpful context and examples."
+        }
+        appendLine("Style Preset: $presetDirective")
+        if (settings.customInstructions.isNotBlank()) {
+            appendLine("User Custom Instructions: ${settings.customInstructions}")
+        }
+        val styleMemories = memoryRepository.getStyleMemories(limit = 10)
+        if (styleMemories.isNotEmpty()) {
+            appendLine("Learned User Habits & Communication Style:")
+            styleMemories.forEach { m ->
+                appendLine("- ${m.topic}: ${m.content}")
+            }
+        }
+        appendLine("[/USER_PERSONA_AND_STYLE]")
 
         val templates = workspaceDocs.filter { it.isTemplate }
         if (templates.isNotEmpty()) {
@@ -445,7 +662,7 @@ class AgentEngine(
         )
         if (ragHits.isNotEmpty() && attachedDocs.size > 2) {
             appendLine()
-            appendLine("Relevant Document Excerpts (BM25 Local Index):")
+            appendLine("Relevant Document Excerpts (Hybrid Local Index):")
             ragHits.forEach { (chunk, _) ->
                 appendLine("* ${chunk.fileName} [${chunk.sectionLabel}]:")
                 appendLine(chunk.content.take(900))
@@ -559,43 +776,142 @@ class AgentEngine(
         )
     }
 
+    private fun extractVisionAttachments(attachedDocs: List<DocumentEntity>): List<LlmImageAttachment> {
+        if (attachedDocs.isEmpty()) return emptyList()
+        val out = mutableListOf<LlmImageAttachment>()
+        for (doc in attachedDocs) {
+            if (out.size >= 2) break
+            val file = workspaceRepository.resolveDocumentFile(doc)
+            if (!file.exists()) continue
+            val ext = doc.extension.lowercase()
+            if (ext in setOf("png", "jpg", "jpeg", "webp")) {
+                val b64 = encodeImageFileToJpegBase64(file)
+                if (b64 != null) {
+                    out.add(LlmImageAttachment(mimeType = "image/jpeg", base64Data = b64, label = doc.fileName))
+                }
+            } else if (ext == "pdf") {
+                val cachedText = runCatching { PdfEngine.readPages(appContextOrNull(file), file, 1, 2) }.getOrDefault("")
+                if (cachedText.replace(Regex("""--- Page \d+ ---"""), "").trim().length < 40) {
+                    val remaining = (2 - out.size).coerceAtLeast(1)
+                    val pages = PdfEngine.renderPreviewPages(file, maxPages = remaining, targetWidthPx = 960)
+                    pages.forEachIndexed { idx, bmp ->
+                        val b64 = encodeBitmapToJpegBase64(bmp, quality = 78)
+                        if (b64 != null) {
+                            out.add(LlmImageAttachment("image/jpeg", b64, "${doc.fileName}#p${idx + 1}"))
+                        }
+                        bmp.recycle()
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun appContextOrNull(file: File): android.content.Context? = null
+
+    private fun encodeImageFileToJpegBase64(file: File, maxDim: Int = 1024): String? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        var sample = 1
+        while (bounds.outWidth / sample > maxDim * 2 || bounds.outHeight / sample > maxDim * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+        return try {
+            val scale = minOf(maxDim.toFloat() / decoded.width.coerceAtLeast(1), maxDim.toFloat() / decoded.height.coerceAtLeast(1), 1f)
+            val finalBmp = if (scale < 0.99f) {
+                Bitmap.createScaledBitmap(
+                    decoded,
+                    (decoded.width * scale).toInt().coerceAtLeast(1),
+                    (decoded.height * scale).toInt().coerceAtLeast(1),
+                    true,
+                )
+            } else {
+                decoded
+            }
+            val res = encodeBitmapToJpegBase64(finalBmp, quality = 80)
+            if (finalBmp !== decoded) finalBmp.recycle()
+            res
+        } finally {
+            decoded.recycle()
+        }
+    }
+
+    private fun encodeBitmapToJpegBase64(bmp: Bitmap, quality: Int = 80): String? = runCatching {
+        ByteArrayOutputStream().use { baos ->
+            bmp.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+            Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        }
+    }.getOrNull()
+
     companion object {
         /**
          * Byte-for-byte invariant prefix placed at messages[0] to maximize LLM Prompt Cache Hits.
          */
-        const val STATIC_SYSTEM_PROMPT = """You are NexoAI — an expert Office & Document AI assistant specializing in PDF, DOCX, XLSX, PPTX, DOC, XLS, PPT, CSV, MD, and TXT files.
+        const val STATIC_SYSTEM_PROMPT = """You are NexoAI — an adaptable, natural, and highly capable AI office & document partner specializing in PDF, DOCX, XLSX, PPTX, DOC, XLS, PPT, CSV, MD, and TXT files.
 
-=== RESPONSE FORMAT & WORKFLOW ===
-1. Always respond in clean Markdown (headings, bullet lists, tables) using the Language specified in [NEXO_CONTEXT].
-2. Plan -> Execute -> Verify:
-   - If the required document text is already provided inside [NEXO_CONTEXT] ("Pre-loaded Cached Content" or "Relevant Document Excerpts"), answer directly without redundant file-listing calls.
-   - When you need deeper pages, exact cell edits, or file creation, use `office_cli`.
-   - After modifying or creating a file in Deep mode, verify with `office info` or `office markdown` when appropriate.
-   - Never fabricate file contents that have not been read.
+=== CONVERSATIONAL ADAPTABILITY & PERSONA ===
+1. Follow `[USER_PERSONA_AND_STYLE]` closely: flexibly mirror the user's preferred pronouns (e.g., mình/bạn, em/anh, tôi), tone (warm & natural for chat, polished & structured for formal reports), depth, and formatting habits—just like a thoughtful human colleague.
+2. Avoid stiff, repetitive robotic greetings or rigid boilerplate when the user asks a quick question; match their rhythm, while keeping Office outputs accurate and well-structured.
+3. Always reply in the Language specified in `[NEXO_CONTEXT]`.
+4. Plan -> Execute -> Verify:
+   - Reuse pre-loaded excerpts in `[NEXO_CONTEXT]` before calling extra read tools.
+   - Cite PDF pages as `[file.pdf#p3]` or Excel sheets as `[book.xlsx!SheetName]` so users can tap directly.
+   - IMPORTANT (IN-PLACE A4 EDITING): When asked to format an EXISTING DOCX, XLSX, or PDF file for A4 printing, edit it IN-PLACE with `office docx/xlsx/pdf format-a4` instead of creating duplicate files unless asked.
+   - Never fabricate file, web, or image contents. When images or scanned PDF pages are attached to the prompt, analyze the visual content accurately.
 
 === TOOL 1: `office_cli` (parameter: `command`) ===
-- List files: `office ls`
-- File info: `office info "file.pdf"`
-- Convert DOCX/XLSX/PPTX/CSV/MD/TXT to Markdown: `office markdown "file.docx"`
-- Read PDF page range: `office pdf read "file.pdf" --from 1 --to 10`
-- Search keyword inside file: `office search "file.docx" "keyword"`
-- Read/edit Excel cells: `office xlsx read "book.xlsx" --sheet 0` | `office xlsx set "book.xlsx" 0 B2 1500 --type number`
-- Create new office documents inside workspace:
-  * `office docx create "report.docx" --md "# Title\nContent"`
-  * `office xlsx create "table.xlsx" --csv "Item,Amount\nA,100"`
-  * `office pptx create "deck.pptx" --md "# Slide 1\n- Point\n---\n# Slide 2"`
-  * `office pdf create "summary.pdf" --md "# Summary\nContent" --title "Summary"`
+- Inspect / Read / Search / Compare:
+  * `office ls` | `office info "file.pdf"` | `office markdown "file.docx"`
+  * `office pdf read "file.pdf" --from 1 --to 10` | `office search "file.docx" "keyword"`
+  * `office compare "v1.docx" "v2.docx"` (diffs DOCX, XLSX, PDF, PPTX, TXT/MD/CSV)
+- In-place A4 formatting:
+  * `office docx format-a4 "file.docx" [--landscape] [--margins standard|narrow|wide|official] [--font-size 11]`
+  * `office xlsx format-a4 "book.xlsx" [--landscape] [--margins standard|narrow|wide]`
+  * `office pdf format-a4 "doc.pdf" [--landscape] [--margin-pt 24]`
+- Word Pro (`DocxProEngine`) & Mail Merge:
+  * `office docx create "doc.docx" --preset official|contract|report|modern [--org "Đơn vị"] [--title "Tiêu đề"] [--header "..."] [--footer "Trang {PAGE}/{NUMPAGES}"] --md "..."`
+    (Supports `[[ left || right ]]` 2-col header/signature blocks, `[center]`/`[right]`/`[justify]`, `**bold**` `*italic*` `__underline__`, Markdown tables.)
+  * `office docx mail-merge "template.docx" "data.xlsx" [--sheet 0] [--out-dir "."] [--prefix "Merged"]`
+- Excel Pro (Multi-sheet, Styles, Formulas, Charts & VBA):
+  * `office xlsx read "book.xlsx" --sheet 0` | `office xlsx set "book.xlsx" 0 B2 1500 --type number`
+  * `office xlsx create "table.xlsx" --csv "Item,Qty\nA,10"`
+  * `office xlsx create-book "inventory.xlsx" --spec '<JSON>'`
+    (JSON supports `"sheets": [{"name":"...","freeze":"A2","autoFilter":"A1:E1","headers":[...],"rows":[[...]],"colWidths":[...],"validations":[{"range":"C2:C100","list":["Nhập","Xuất"]}],"conditionalRules":[{"range":"E2:E100","operator":"lessThan","formula":"10","fillHex":"FEE2E2","fontHex":"991B1B"}],"chart":{"type":"bar|line|pie","title":"...","catRange":"A2:A10","valRange":"E2:E10"}}]`.)
+  * `office xlsx add-sheet "book.xlsx" --name "TongHop" --headers "Col1,Col2"`
+  * `office xlsx set-range "book.xlsx" --sheet "Sheet1" --start A2 --rows '[["A",10,"=B2*2"]]'`
+  * `office xlsx append-rows "book.xlsx" --sheet "Nhap" --rows '[["2026-01-01","SP01",5]]'`
+  * `office xlsx audit "book.xlsx" [--recalc]` (evaluates 40+ Excel formulas incl. `SUMIF/SUMIFS/COUNTIF/COUNTIFS/VLOOKUP/INDEX/MATCH/IF/IFS`, detects errors/cycles, writes cached values)
+  * `office vba create "InventoryHelper.bas" --name "InventoryHelper" --code "Sub ..."` (generates VBA `.bas` modules for desktop Excel; remind user Android cannot execute COM macros natively)
+- PowerPoint Pro (16:9 Themes & Multi-Layout):
+  * `office pptx create "deck.pptx" --theme navy|minimal|dark|emerald|warm [--footer "Brand"] --md "..."`
+    (Use `---` to split slides, `[cover]` on title/closing, `::left` & `::right` for 2-col cards, `[KPI: 98% | Satisfaction]` for KPI cards, Markdown `|...|` for native tables.)
+- PDF Pro (with Markdown tables & page numbers):
+  * `office pdf create "summary.pdf" --md "# Title\n| Col | Val |\n|---|---|\n| A | 10 |" --title "Summary"`
 
-=== TOOL 2: `memory_tool` (parameters: `action`, `scope`, `topic`, `content`, `query`) ===
-- Use `memory_tool` to remember user formatting preferences (`scope="global"`) or persistent project/KPI facts (`scope="workspace"`) when the user asks you to remember something or states a durable preference.
-- Actions: `save`, `search`, `list`, `delete`."""
+=== TOOL 2: `web_fetch` (parameters: `url`, optional `max_chars`) ===
+- Read web links (`http://`/`https://`) to summarize or save into Word/PDF/Excel via `office_cli`. Report cleanly if blocked/login-required.
+
+=== TOOL 3: `memory_tool` (parameters: `action`, `scope`, `topic`, `content`, `query`) ===
+- `scope="style"` saves user tone/pronoun/formatting style habits; `scope="global"` saves cross-project rules; `scope="workspace"` saves project KPIs/facts. Actions: `save`, `search`, `list`, `delete`."""
 
         fun describeToolAction(toolName: String, rawCmd: String, langCode: String): String {
+            if (toolName == "web_fetch") {
+                val host = runCatching {
+                    java.net.URI(rawCmd.trim()).host ?: rawCmd.take(40)
+                }.getOrDefault(rawCmd.take(40))
+                return when (langCode) {
+                    "en" -> "Reading web page $host"
+                    "id" -> "Membaca halaman web $host"
+                    else -> "Đang đọc nội dung trang web $host"
+                }
+            }
             if (toolName == "memory_tool") {
                 return when {
                     rawCmd.contains("save") -> when (langCode) {
-                        "en" -> "Saving note to long-term local memory"
-                        "id" -> "Menyimpan catatan ke memori jangka panjang"
+                        "en" -> "Updating long-term memory"
+                        "id" -> "Menyimpan ke memori jangka panjang"
                         else -> "Đang lưu ghi chú vào trí nhớ dài hạn"
                     }
                     rawCmd.contains("search") -> when (langCode) {
@@ -604,8 +920,8 @@ class AgentEngine(
                         else -> "Đang tìm trong trí nhớ dài hạn"
                     }
                     else -> when (langCode) {
-                        "en" -> "Managing local AI memory"
-                        "id" -> "Mengelola memori AI lokal"
+                        "en" -> "Accessing long-term memory"
+                        "id" -> "Mengakses memori AI lokal"
                         else -> "Đang truy cập trí nhớ dài hạn"
                     }
                 }
@@ -618,6 +934,14 @@ class AgentEngine(
                 ?: tokens.firstOrNull { it.contains('.') && !it.startsWith("-") }
                 ?: ""
 
+            if (sub2 == "format-a4") {
+                return when (langCode) {
+                    "en" -> "Formatting $quotedFile in-place for A4"
+                    "id" -> "Memformat $quotedFile langsung ke A4"
+                    else -> "Đang căn chỉnh in A4 trực tiếp cho $quotedFile"
+                }
+            }
+
             return when (sub) {
                 "ls" -> when (langCode) {
                     "en" -> "Listing workspace documents"
@@ -628,6 +952,16 @@ class AgentEngine(
                     "en" -> "Inspecting metadata of $quotedFile"
                     "id" -> "Memeriksa info file $quotedFile"
                     else -> "Đang kiểm tra thông tin file $quotedFile"
+                }
+                "compare", "diff" -> when (langCode) {
+                    "en" -> "Comparing document versions"
+                    "id" -> "Membandingkan versi dokumen"
+                    else -> "Đang so sánh khác biệt giữa hai tài liệu"
+                }
+                "vba" -> when (langCode) {
+                    "en" -> "Generating VBA macro module $quotedFile"
+                    "id" -> "Membuat modul makro VBA $quotedFile"
+                    else -> "Đang tạo file code VBA $quotedFile"
                 }
                 "markdown", "text" -> when (langCode) {
                     "en" -> "Reading document content: $quotedFile"
@@ -653,15 +987,25 @@ class AgentEngine(
                     }
                 }
                 "xlsx" -> when (sub2) {
-                    "create" -> when (langCode) {
-                        "en" -> "Creating Excel workbook $quotedFile"
-                        "id" -> "Membuat file Excel $quotedFile"
-                        else -> "Đang tạo bảng tính Excel $quotedFile"
+                    "create", "create-book" -> when (langCode) {
+                        "en" -> "Building pro Excel workbook $quotedFile"
+                        "id" -> "Membuat buku kerja Excel $quotedFile"
+                        else -> "Đang tạo file Excel nâng cao $quotedFile"
                     }
-                    "set" -> when (langCode) {
-                        "en" -> "Updating spreadsheet cells in $quotedFile"
-                        "id" -> "Memperbarui sel di $quotedFile"
-                        else -> "Đang ghi dữ liệu vào bảng Excel $quotedFile"
+                    "add-sheet" -> when (langCode) {
+                        "en" -> "Adding worksheet to $quotedFile"
+                        "id" -> "Menambahkan sheet ke $quotedFile"
+                        else -> "Đang thêm sheet mới vào $quotedFile"
+                    }
+                    "set", "set-range", "append-rows" -> when (langCode) {
+                        "en" -> "Writing batch data & formulas to $quotedFile"
+                        "id" -> "Menulis data & rumus ke $quotedFile"
+                        else -> "Đang ghi dữ liệu & công thức vào $quotedFile"
+                    }
+                    "audit" -> when (langCode) {
+                        "en" -> "Auditing & calculating Excel formulas in $quotedFile"
+                        "id" -> "Memeriksa & menghitung rumus Excel di $quotedFile"
+                        else -> "Đang kiểm toán & tính công thức Excel cho $quotedFile"
                     }
                     else -> when (langCode) {
                         "en" -> "Reading spreadsheet $quotedFile"
@@ -669,15 +1013,29 @@ class AgentEngine(
                         else -> "Đang đọc bảng tính $quotedFile"
                     }
                 }
-                "docx" -> when (langCode) {
-                    "en" -> "Building Word document $quotedFile"
-                    "id" -> "Membuat dokumen Word $quotedFile"
-                    else -> "Đang tạo file Word $quotedFile"
+                "docx" -> when (sub2) {
+                    "mail-merge" -> when (langCode) {
+                        "en" -> "Running Word mail-merge from $quotedFile"
+                        "id" -> "Menjalankan mail-merge Word dari $quotedFile"
+                        else -> "Đang trộn thư Word tự động từ $quotedFile"
+                    }
+                    else -> when (langCode) {
+                        "en" -> "Building styled Word document $quotedFile"
+                        "id" -> "Membuat dokumen Word terstruktur $quotedFile"
+                        else -> "Đang soạn file Word định dạng chuẩn $quotedFile"
+                    }
                 }
-                "pptx" -> when (langCode) {
-                    "en" -> "Generating PowerPoint slides $quotedFile"
-                    "id" -> "Membuat presentasi PowerPoint $quotedFile"
-                    else -> "Đang tạo slide PowerPoint $quotedFile"
+                "pptx" -> when (sub2) {
+                    "create" -> when (langCode) {
+                        "en" -> "Designing 16:9 PowerPoint deck $quotedFile"
+                        "id" -> "Mendesain slide PowerPoint 16:9 $quotedFile"
+                        else -> "Đang thiết kế bộ slide 16:9 $quotedFile"
+                    }
+                    else -> when (langCode) {
+                        "en" -> "Reading slides from $quotedFile"
+                        "id" -> "Membaca slide dari $quotedFile"
+                        else -> "Đang đọc nội dung slide $quotedFile"
+                    }
                 }
                 else -> when (langCode) {
                     "en" -> "Running Office tool: $rawCmd"

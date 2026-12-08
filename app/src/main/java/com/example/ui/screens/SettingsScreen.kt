@@ -87,6 +87,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.BuildConfig
 import com.example.data.AccentPreset
+import com.example.data.AiStylePreset
 import com.example.data.AppFontFamilyOption
 import com.example.data.AppSettings
 import com.example.data.ChatBackgroundPreset
@@ -136,6 +137,9 @@ fun SettingsScreen(
         customApiKey: String,
         customModelId: String,
     ) -> Unit,
+    onSelectAiStylePreset: (AiStylePreset) -> Unit,
+    onSaveCustomInstructions: (String) -> Unit,
+    onToggleAdaptiveLearning: (Boolean) -> Unit,
     onWipeAllData: () -> Unit,
 ) {
     BackHandler { onBack() }
@@ -154,6 +158,7 @@ fun SettingsScreen(
     var showProviderKeysDialog by remember { mutableStateOf(false) }
     var showCliHelpDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
+    var showPersonalizationDialog by remember { mutableStateOf(false) }
     var showWipeConfirmDialog by remember { mutableStateOf(false) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -351,6 +356,14 @@ fun SettingsScreen(
                 value = "${memories.size}",
                 onClick = { showMemoryDialog = true },
                 modifier = Modifier.testTag("settings_memory_row"),
+            )
+            GroupDivider()
+            SettingsValueRow(
+                icon = Icons.Outlined.Psychology,
+                title = strings.personalizationTitle,
+                value = settings.aiStylePreset.name,
+                onClick = { showPersonalizationDialog = true },
+                modifier = Modifier.testTag("settings_personalization_row"),
             )
             GroupDivider()
             SettingsValueRow(
@@ -945,6 +958,88 @@ fun SettingsScreen(
                 }
             },
             confirmButton = { TextButton(onClick = { showAboutDialog = false }) { Text(strings.closeLabel) } },
+        )
+    }
+
+    if (showPersonalizationDialog) {
+        var draftPreset by remember(settings.aiStylePreset) { mutableStateOf(settings.aiStylePreset) }
+        var draftInstructions by remember(settings.customInstructions) { mutableStateOf(settings.customInstructions) }
+        var draftAdaptive by remember(settings.adaptiveLearningEnabled) { mutableStateOf(settings.adaptiveLearningEnabled) }
+
+        AlertDialog(
+            onDismissRequest = { showPersonalizationDialog = false },
+            title = { Text(strings.personalizationTitle) },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        text = strings.aiStylePresetLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colors.textSecondary,
+                    )
+                    AiStylePreset.entries.forEach { preset ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { draftPreset = preset }
+                                .padding(vertical = 4.dp),
+                        ) {
+                            RadioButton(selected = draftPreset == preset, onClick = { draftPreset = preset })
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = when (preset) {
+                                    AiStylePreset.ADAPTIVE -> "Adaptive (Tự học / ChatGPT-like)"
+                                    AiStylePreset.CONCISE -> "Concise (Ngắn gọn, súc tích)"
+                                    AiStylePreset.EXECUTIVE -> "Executive (Trang trọng, hành chính)"
+                                    AiStylePreset.DETAILED -> "Detailed (Chi tiết, từng bước)"
+                                },
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.textPrimary,
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = colors.border)
+
+                    OutlinedTextField(
+                        value = draftInstructions,
+                        onValueChange = { draftInstructions = it },
+                        label = { Text(strings.customInstructionsLabel) },
+                        placeholder = { Text("vd: Luôn dùng ngôi xưng mình/bạn, không dùng emoji...") },
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = strings.adaptiveLearningLabel,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.textPrimary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(checked = draftAdaptive, onCheckedChange = { draftAdaptive = it })
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onSelectAiStylePreset(draftPreset)
+                        onSaveCustomInstructions(draftInstructions)
+                        onToggleAdaptiveLearning(draftAdaptive)
+                        showPersonalizationDialog = false
+                    },
+                ) { Text(strings.saveLabel) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPersonalizationDialog = false }) { Text(strings.cancelLabel) }
+            },
         )
     }
 

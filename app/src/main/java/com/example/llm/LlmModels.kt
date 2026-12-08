@@ -35,6 +35,12 @@ data class ToolCallData(
     val argumentsJson: String,
 )
 
+data class LlmImageAttachment(
+    val mimeType: String,
+    val base64Data: String,
+    val label: String = "",
+)
+
 data class LlmMessage(
     val role: String, // "system", "user", "assistant", "tool"
     val content: String,
@@ -45,6 +51,7 @@ data class LlmMessage(
     val toolCallId: String? = null,
     val toolName: String? = null,
     val reasoningDetailsJson: String? = null,
+    val imageAttachments: List<LlmImageAttachment> = emptyList(),
 )
 
 enum class LlmErrorKind {

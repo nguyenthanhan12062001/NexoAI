@@ -69,6 +69,10 @@ class ChatRepository(
         chatDao.deleteSession(sessionId)
     }
 
+    suspend fun deleteMessagesFrom(sessionId: String, fromCreatedAt: Long) {
+        chatDao.deleteMessagesFrom(sessionId, fromCreatedAt)
+    }
+
     fun decodeAttachedDocIds(rawJson: String): List<String> =
         runCatching { json.decodeFromString<List<String>>(rawJson) }.getOrDefault(emptyList())
 }

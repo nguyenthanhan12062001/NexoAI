@@ -297,6 +297,152 @@ object KotlinOoxmlEngine {
         return """<w:p><w:r><w:rPr>$boldTag<w:sz w:val="$sizeHalfPts"/></w:rPr><w:t xml:space="preserve">${xmlEscape(text)}</w:t></w:r></w:p>"""
     }
 
+    /**
+     * Format an existing DOCX file IN-PLACE for clean A4 print layout:
+     * - Sets A4 page size (portrait 11906x16838 or landscape 16838x11906 twips)
+     * - Configures print margins (standard, narrow, wide, or official VN decree 30/2020)
+     * - Normalizes table widths & thin borders so tables do not overflow A4 margins
+     * - Preserves existing images, media, styles, headers/footers, and relationships
+     */
+    fun formatDocxA4(
+        file: File,
+        landscape: Boolean = false,
+        marginsPreset: String = "standard",
+        fontSizePt: Int = 0,
+    ): String {
+        val entries = readZipEntries(file)
+        val docBytes = entries["word/document.xml"]
+            ?: throw IllegalArgumentException("Not a valid DOCX file: missing word/document.xml")
+        val doc = parseXml(docBytes)
+        val body = doc.getElementsByTagNameNS("*", "body").item(0) as? Element
+            ?: throw IllegalArgumentException("Invalid DOCX body")
+        val ns = body.namespaceURI ?: "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+        val pageW = if (landscape) 16838 else 11906
+        val pageH = if (landscape) 11906 else 16838
+        val (mTop, mRight, mBottom, mLeft) = when (marginsPreset.lowercase()) {
+            "narrow" -> listOf(720, 720, 720, 720)
+            "wide" -> listOf(1440, 1800, 1440, 1800)
+            "official" -> listOf(1134, 850, 1134, 1701) // Top 2cm, Right 1.5cm, Bottom 2cm, Left 3cm
+            else -> listOf(1134, 1134, 1134, 1418) // Top/Right/Bottom 2cm, Left 2.5cm
+        }
+        val printableTwips = (pageW - mLeft - mRight).coerceAtLeast(4000)
+
+        var sectPr = (0 until body.childNodes.length)
+            .map { body.childNodes.item(it) }
+            .firstOrNull { it.nodeType == Node.ELEMENT_NODE && (it as Element).localName == "sectPr" } as? Element
+        if (sectPr == null) {
+            sectPr = doc.createElementNS(ns, "w:sectPr")
+            body.appendChild(sectPr)
+        }
+
+        val pgSz = (0 until sectPr.childNodes.length)
+            .map { sectPr.childNodes.item(it) }
+            .firstOrNull { it.nodeType == Node.ELEMENT_NODE && (it as Element).localName == "pgSz" } as? Element
+            ?: doc.createElementNS(ns, "w:pgSz").also { sectPr.appendChild(it) }
+        pgSz.setAttribute("w:w", pageW.toString())
+        pgSz.setAttribute("w:h", pageH.toString())
+        if (landscape) pgSz.setAttribute("w:orient", "landscape") else pgSz.removeAttribute("w:orient")
+
+        val pgMar = (0 until sectPr.childNodes.length)
+            .map { sectPr.childNodes.item(it) }
+            .firstOrNull { it.nodeType == Node.ELEMENT_NODE && (it as Element).localName == "pgMar" } as? Element
+            ?: doc.createElementNS(ns, "w:pgMar").also { sectPr.appendChild(it) }
+        pgMar.setAttribute("w:top", mTop.toString())
+        pgMar.setAttribute("w:right", mRight.toString())
+        pgMar.setAttribute("w:bottom", mBottom.toString())
+        pgMar.setAttribute("w:left", mLeft.toString())
+        if (!pgMar.hasAttribute("w:header")) pgMar.setAttribute("w:header", "720")
+        if (!pgMar.hasAttribute("w:footer")) pgMar.setAttribute("w:footer", "720")
+
+        // Normalize tables to fit A4 printable width & ensure readable borders
+        val tables = body.getElementsByTagNameNS("*", "tbl")
+        var tablesFormatted = 0
+        for (i in 0 until tables.length) {
+            val tbl = tables.item(i) as? Element ?: continue
+            var tblPr = (0 until tbl.childNodes.length)
+                .map { tbl.childNodes.item(it) }
+                .firstOrNull { it.nodeType == Node.ELEMENT_NODE && (it as Element).localName == "tblPr" } as? Element
+            if (tblPr == null) {
+                tblPr = doc.createElementNS(ns, "w:tblPr")
+                tbl.insertBefore(tblPr, tbl.firstChild)
+            }
+            val tblW = (0 until tblPr.childNodes.length)
+                .map { tblPr.childNodes.item(it) }
+                .firstOrNull { it.nodeType == Node.ELEMENT_NODE && (it as Element).localName == "tblW" } as? Element
+                ?: doc.createElementNS(ns, "w:tblW").also { tblPr.appendChild(it) }
+            tblW.setAttribute("w:w", printableTwips.toString())
+            tblW.setAttribute("w:type", "dxa")
+
+            val hasBorders = (0 until tblPr.childNodes.length).any {
+                val n = tblPr.childNodes.item(it)
+                n.nodeType == Node.ELEMENT_NODE && (n as Element).localName == "tblBorders"
+            }
+            if (!hasBorders) {
+                val borders = doc.createElementNS(ns, "w:tblBorders")
+                listOf("top", "left", "bottom", "right", "insideH", "insideV").forEach { edge ->
+                    val b = doc.createElementNS(ns, "w:$edge")
+                    b.setAttribute("w:val", "single")
+                    b.setAttribute("w:sz", "4")
+                    b.setAttribute("w:space", "0")
+                    b.setAttribute("w:color", "CBD5E1")
+                    borders.appendChild(b)
+                }
+                tblPr.appendChild(borders)
+            }
+            tablesFormatted++
+        }
+
+        // Normalize paragraph line spacing if unset & optional body font size
+        val paragraphs = body.getElementsByTagNameNS("*", "p")
+        for (i in 0 until paragraphs.length) {
+            val p = paragraphs.item(i) as? Element ?: continue
+            var pPr = (0 until p.childNodes.length)
+                .map { p.childNodes.item(it) }
+                .firstOrNull { it.nodeType == Node.ELEMENT_NODE && (it as Element).localName == "pPr" } as? Element
+            if (pPr == null) {
+                pPr = doc.createElementNS(ns, "w:pPr")
+                p.insertBefore(pPr, p.firstChild)
+            }
+            val hasSpacing = (0 until pPr.childNodes.length).any {
+                val n = pPr.childNodes.item(it)
+                n.nodeType == Node.ELEMENT_NODE && (n as Element).localName == "spacing"
+            }
+            if (!hasSpacing) {
+                val spacing = doc.createElementNS(ns, "w:spacing")
+                spacing.setAttribute("w:after", "120")
+                spacing.setAttribute("w:line", "276")
+                spacing.setAttribute("w:lineRule", "auto")
+                pPr.appendChild(spacing)
+            }
+        }
+
+        if (fontSizePt in 8..24) {
+            val halfPts = (fontSizePt * 2).toString()
+            val runs = body.getElementsByTagNameNS("*", "r")
+            for (i in 0 until runs.length) {
+                val r = runs.item(i) as? Element ?: continue
+                var rPr = (0 until r.childNodes.length)
+                    .map { r.childNodes.item(it) }
+                    .firstOrNull { it.nodeType == Node.ELEMENT_NODE && (it as Element).localName == "rPr" } as? Element
+                if (rPr == null) {
+                    rPr = doc.createElementNS(ns, "w:rPr")
+                    r.insertBefore(rPr, r.firstChild)
+                }
+                val sz = (0 until rPr.childNodes.length)
+                    .map { rPr.childNodes.item(it) }
+                    .firstOrNull { it.nodeType == Node.ELEMENT_NODE && (it as Element).localName == "sz" } as? Element
+                    ?: doc.createElementNS(ns, "w:sz").also { rPr.appendChild(it) }
+                sz.setAttribute("w:val", halfPts)
+            }
+        }
+
+        entries["word/document.xml"] = serializeXml(doc)
+        writeZipEntries(file, entries)
+        val orient = if (landscape) "landscape" else "portrait"
+        return "Formatted ${file.name} in-place for A4 ($orient, margins=$marginsPreset, $tablesFormatted table(s) normalized)."
+    }
+
     // -------------------------------------------------------------------------
     // XLSX
     // -------------------------------------------------------------------------
@@ -586,6 +732,95 @@ object KotlinOoxmlEngine {
                 "xl/worksheets/sheet1.xml" to worksheetXml.toByteArray(Charsets.UTF_8),
             ),
         )
+    }
+
+    /**
+     * Format all worksheets in an existing XLSX workbook IN-PLACE for clean A4 print layout:
+     * - Enables fitToPage on <sheetPr><pageSetUpPr fitToPage="1"/>
+     * - Sets clean print <pageMargins>
+     * - Sets <pageSetup paperSize="9" orientation="portrait|landscape" fitToWidth="1" fitToHeight="0"/>
+     *   (PaperSize 9 = ISO A4 210x297mm)
+     */
+    fun formatXlsxA4(
+        file: File,
+        landscape: Boolean = false,
+        marginsPreset: String = "standard",
+    ): Int {
+        val entries = readZipEntries(file)
+        val sheets = listXlsxSheets(file)
+        if (sheets.isEmpty()) throw IllegalArgumentException("Workbook has no sheets")
+
+        val (lrMargin, tbMargin) = when (marginsPreset.lowercase()) {
+            "narrow" -> "0.25" to "0.35"
+            "wide" -> "0.9" to "1.0"
+            else -> "0.5" to "0.7"
+        }
+
+        var updatedCount = 0
+        for (sheet in sheets) {
+            val bytes = entries[sheet.path] ?: continue
+            val doc = parseXml(bytes)
+            val root = doc.documentElement
+            val ns = root.namespaceURI ?: "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+            // 1. Ensure <sheetPr><pageSetUpPr fitToPage="1"/></sheetPr> is first child in <worksheet>
+            var sheetPr = (0 until root.childNodes.length)
+                .map { root.childNodes.item(it) }
+                .firstOrNull { it.nodeType == Node.ELEMENT_NODE && (it as Element).localName == "sheetPr" } as? Element
+            if (sheetPr == null) {
+                sheetPr = doc.createElementNS(ns, "sheetPr")
+                root.insertBefore(sheetPr, root.firstChild)
+            }
+            val pageSetUpPr = (0 until sheetPr.childNodes.length)
+                .map { sheetPr.childNodes.item(it) }
+                .firstOrNull { it.nodeType == Node.ELEMENT_NODE && (it as Element).localName == "pageSetUpPr" } as? Element
+                ?: doc.createElementNS(ns, "pageSetUpPr").also { sheetPr.appendChild(it) }
+            pageSetUpPr.setAttribute("fitToPage", "1")
+
+            // Remove existing pageMargins / pageSetup so we place them cleanly at end in valid OOXML order
+            val toRemove = (0 until root.childNodes.length)
+                .map { root.childNodes.item(it) }
+                .filter {
+                    it.nodeType == Node.ELEMENT_NODE &&
+                        ((it as Element).localName == "pageMargins" || it.localName == "pageSetup")
+                }
+            toRemove.forEach { root.removeChild(it) }
+
+            val margins = doc.createElementNS(ns, "pageMargins").apply {
+                setAttribute("left", lrMargin)
+                setAttribute("right", lrMargin)
+                setAttribute("top", tbMargin)
+                setAttribute("bottom", tbMargin)
+                setAttribute("header", "0.3")
+                setAttribute("footer", "0.3")
+            }
+            val pageSetup = doc.createElementNS(ns, "pageSetup").apply {
+                setAttribute("paperSize", "9") // A4
+                setAttribute("orientation", if (landscape) "landscape" else "portrait")
+                setAttribute("fitToWidth", "1")
+                setAttribute("fitToHeight", "0")
+            }
+
+            // Insert before trailing extension lists/drawings if present, else append
+            val extLst = (0 until root.childNodes.length)
+                .map { root.childNodes.item(it) }
+                .firstOrNull {
+                    it.nodeType == Node.ELEMENT_NODE &&
+                        ((it as Element).localName == "drawing" || it.localName == "extLst" || it.localName == "tableParts")
+                }
+            if (extLst != null) {
+                root.insertBefore(margins, extLst)
+                root.insertBefore(pageSetup, extLst)
+            } else {
+                root.appendChild(margins)
+                root.appendChild(pageSetup)
+            }
+
+            entries[sheet.path] = serializeXml(doc)
+            updatedCount++
+        }
+        writeZipEntries(file, entries)
+        return updatedCount
     }
 
     private fun colLettersToIndex(letters: String): Int {

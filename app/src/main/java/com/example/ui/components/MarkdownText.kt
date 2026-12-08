@@ -2,10 +2,13 @@ package com.example.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,9 +17,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -36,12 +41,18 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.theme.LocalChatTypography
 import com.example.ui.theme.LocalNexoColors
 import com.example.ui.theme.NexoMonoFont
+
+private val CITATION_REGEX = Regex(
+    """\[([^\[\]\n\r]+\.(?:pdf|docx?|xlsx?|pptx?|csv|md|txt)(?:#p\d+|![^\[\]\n\r]+)?)\]""",
+    RegexOption.IGNORE_CASE,
+)
 
 private sealed interface MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock
@@ -51,6 +62,7 @@ private sealed interface MdBlock {
     data class TableBlock(val headers: List<String>, val rows: List<List<String>>) : MdBlock
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MarkdownText(
     markdown: String,
@@ -58,8 +70,12 @@ fun MarkdownText(
     modifier: Modifier = Modifier,
     fontFamilyOverride: FontFamily? = null,
     fontScaleOverride: Float? = null,
+    onCitationClick: ((String) -> Unit)? = null,
 ) {
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
+    val citations = remember(markdown) {
+        CITATION_REGEX.findAll(markdown).map { it.groupValues[1].trim() }.distinct().toList()
+    }
     val colors = LocalNexoColors.current
     val chatTypo = LocalChatTypography.current
     val activeFamily = fontFamilyOverride ?: chatTypo.fontFamily
@@ -223,6 +239,43 @@ fun MarkdownText(
                             }
                         }
                         Spacer(Modifier.height(2.dp))
+                    }
+                }
+            }
+            if (citations.isNotEmpty() && onCitationClick != null) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                ) {
+                    citations.take(6).forEach { cite ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(colors.accentPrimary.copy(alpha = 0.14f))
+                                .border(1.dp, colors.accentSecondary.copy(alpha = 0.45f), CircleShape)
+                                .clickable { onCitationClick(cite) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Description,
+                                contentDescription = cite,
+                                tint = colors.accentSecondary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = cite,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textPrimary,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }

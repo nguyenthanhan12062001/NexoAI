@@ -14,6 +14,7 @@ import com.example.llm.OpenAiCompatClient
 import com.example.office.OfficeCliExecutor
 import com.example.office.PdfEngine
 import com.example.update.AppUpdater
+import com.example.web.WebFetcher
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
@@ -37,6 +38,8 @@ class NexoApp : Application() {
     lateinit var kiloCatalogService: KiloCatalogService
         private set
     lateinit var officeCliExecutor: OfficeCliExecutor
+        private set
+    lateinit var webFetcher: WebFetcher
         private set
     lateinit var agentEngine: AgentEngine
         private set
@@ -71,6 +74,7 @@ class NexoApp : Application() {
         val openAiClient = OpenAiCompatClient(okHttpClient)
         val fallbackManager = FallbackManager(openAiClient)
         officeCliExecutor = OfficeCliExecutor(this)
+        webFetcher = WebFetcher(okHttpClient)
         documentRagRepository = DocumentRagRepository(
             chunkDao = database.documentChunkDao(),
             workspaceRepository = workspaceRepository,
@@ -86,6 +90,7 @@ class NexoApp : Application() {
             officeCli = officeCliExecutor,
             memoryRepository = memoryRepository,
             documentRagRepository = documentRagRepository,
+            webFetcher = webFetcher,
         )
     }
 }

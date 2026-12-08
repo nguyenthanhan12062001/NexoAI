@@ -53,7 +53,7 @@ jobs:
           python3 scripts/ci/version_guard.py --repo-root . --strict-git $( [ "${{ github.ref_type }}" = "tag" ] && echo "--verify-tag $TAG" )
           python3 scripts/ci/workflow_guard.py --repo-root . validate
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             echo "::error::GitHub Release '$TAG' already exists! Duplicate releases are blocked."
             exit 1
           fi
@@ -96,9 +96,18 @@ jobs:
       - name: Publish Stable Latest GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: ${{ needs.validate-release.outputs.release_notes }}
         run: |
           TAG="${{ needs.validate-release.outputs.release_tag }}"
+          printf '%s\n' "$RELEASE_NOTES" > "${{ runner.temp }}/release-notes.md"
+          TARGET_ARGS=()
+          if [ "${{ github.ref_type }}" != "tag" ]; then
+            TARGET_ARG="--target ${{ github.sha }}"
+            TARGET_ARGS=($TARGET_ARG)
+          fi
           gh release create "$TAG" dist/* \
+            --repo "${{ github.repository }}" \
+            "${TARGET_ARGS[@]}" \
             --title "NexoAI $TAG" \
-            --notes "${{ needs.validate-release.outputs.release_notes }}" \
+            --notes-file "${{ runner.temp }}/release-notes.md" \
             --latest
