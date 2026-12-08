@@ -561,6 +561,60 @@ object KotlinOoxmlEngine {
         return sb.toString().trim()
     }
 
+    data class SpreadsheetSheetPreview(
+        val name: String,
+        val rows: List<List<String>>,
+        val totalRowsInSheet: Int = rows.size,
+    )
+
+    fun readXlsxStructured(
+        file: File,
+        sheetSelector: String? = null,
+        maxRows: Int = 200,
+    ): List<SpreadsheetSheetPreview> {
+        val entries = readZipEntries(file)
+        val sharedStrings = loadSharedStrings(entries)
+        val sheets = listXlsxSheets(file)
+        if (sheets.isEmpty()) return emptyList()
+
+        val selected = if (sheetSelector.isNullOrBlank()) {
+            sheets
+        } else {
+            val idx = sheetSelector.toIntOrNull()
+            sheets.filter {
+                (idx != null && it.index == idx) || it.name.equals(sheetSelector, ignoreCase = true)
+            }.ifEmpty { sheets }
+        }
+
+        val out = mutableListOf<SpreadsheetSheetPreview>()
+        for (sheet in selected) {
+            val bytes = entries[sheet.path] ?: continue
+            val doc = parseXml(bytes)
+            val rows = doc.getElementsByTagNameNS("*", "row")
+            val parsedRows = mutableListOf<Map<Int, String>>()
+            var maxCol = 0
+            for (r in 0 until rows.length.coerceAtMost(maxRows)) {
+                val rowEl = rows.item(r) as? Element ?: continue
+                val cells = rowEl.getElementsByTagNameNS("*", "c")
+                val rowMap = LinkedHashMap<Int, String>()
+                for (c in 0 until cells.length) {
+                    val cellEl = cells.item(c) as? Element ?: continue
+                    val ref = cellEl.getAttribute("r")
+                    val colIdx = colLettersToIndex(ref.takeWhile { it.isLetter() }).coerceAtLeast(0)
+                    maxCol = maxOf(maxCol, colIdx)
+                    rowMap[colIdx] = readXlsxCellDisplay(cellEl, sharedStrings)
+                }
+                parsedRows.add(rowMap)
+            }
+            val colCount = (maxCol + 1).coerceIn(1, 32)
+            val grid = parsedRows.map { rowMap ->
+                (0 until colCount).map { col -> rowMap[col] ?: "" }
+            }
+            out.add(SpreadsheetSheetPreview(name = sheet.name, rows = grid, totalRowsInSheet = rows.length))
+        }
+        return out
+    }
+
     private fun readXlsxCellDisplay(cellEl: Element, sharedStrings: List<String>): String {
         val type = cellEl.getAttribute("t")
         val fNode = cellEl.getElementsByTagNameNS("*", "f").item(0)
@@ -831,7 +885,7 @@ object KotlinOoxmlEngine {
         return acc - 1
     }
 
-    private fun colIndexToLetters(index: Int): String {
+    fun colIndexToLetters(index: Int): String {
         var n = index
         val sb = StringBuilder()
         while (n >= 0) {

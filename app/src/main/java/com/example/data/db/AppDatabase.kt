@@ -15,8 +15,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ChatMessageEntity::class,
         MemoryNoteEntity::class,
         DocumentChunkEntity::class,
+        SkillEntity::class,
+        PluginEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -25,6 +27,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun chatDao(): ChatDao
     abstract fun memoryDao(): MemoryDao
     abstract fun documentChunkDao(): DocumentChunkDao
+    abstract fun skillDao(): SkillDao
+    abstract fun pluginDao(): PluginDao
 
     companion object {
         @Volatile
@@ -70,6 +74,43 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS skills (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        description TEXT NOT NULL,
+                        promptInstructions TEXT NOT NULL,
+                        triggerHint TEXT NOT NULL,
+                        isEnabled INTEGER NOT NULL,
+                        isBuiltIn INTEGER NOT NULL,
+                        updatedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_skills_isEnabled ON skills(isEnabled)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS plugins (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        description TEXT NOT NULL,
+                        baseUrl TEXT NOT NULL,
+                        method TEXT NOT NULL,
+                        headersJson TEXT NOT NULL,
+                        defaultParamsJson TEXT NOT NULL,
+                        isEnabled INTEGER NOT NULL,
+                        isBuiltIn INTEGER NOT NULL,
+                        updatedAt INTEGER NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_plugins_isEnabled ON plugins(isEnabled)")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -77,7 +118,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "nexoai.db",
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

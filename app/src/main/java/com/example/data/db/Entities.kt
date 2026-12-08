@@ -138,3 +138,42 @@ data class DocumentChunkEntity(
     val fileSignature: String, // "$sizeBytes:$lastModified" for instant cache validation
     val updatedAt: Long = System.currentTimeMillis(),
 )
+
+/**
+ * Modular AI Skill (prompt playbook / .md / SKILL.md instruction package) stored locally in Room.
+ */
+@Entity(
+    tableName = "skills",
+    indices = [Index("isEnabled")],
+)
+data class SkillEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val description: String = "",
+    val promptInstructions: String,
+    val triggerHint: String = "",
+    val isEnabled: Boolean = true,
+    val isBuiltIn: Boolean = false,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+/**
+ * Custom HTTP/REST API Plugin exposed to the AI via `plugin_call`.
+ */
+@Entity(
+    tableName = "plugins",
+    indices = [Index("isEnabled")],
+)
+data class PluginEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val description: String = "",
+    val baseUrl: String,
+    val method: String = "GET", // GET or POST
+    val headersJson: String = "{}",
+    val defaultParamsJson: String = "{}",
+    val isEnabled: Boolean = true,
+    val isBuiltIn: Boolean = false,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+

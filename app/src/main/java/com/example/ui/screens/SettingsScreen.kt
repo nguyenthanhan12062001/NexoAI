@@ -54,6 +54,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -140,6 +141,8 @@ fun SettingsScreen(
     onSelectAiStylePreset: (AiStylePreset) -> Unit,
     onSaveCustomInstructions: (String) -> Unit,
     onToggleAdaptiveLearning: (Boolean) -> Unit,
+    activeSkillsPluginsCount: Int = 0,
+    onOpenSkillsPlugins: () -> Unit = {},
     onWipeAllData: () -> Unit,
 ) {
     BackHandler { onBack() }
@@ -356,6 +359,14 @@ fun SettingsScreen(
                 value = "${memories.size}",
                 onClick = { showMemoryDialog = true },
                 modifier = Modifier.testTag("settings_memory_row"),
+            )
+            GroupDivider()
+            SettingsValueRow(
+                icon = Icons.Rounded.Extension,
+                title = strings.skillsPluginsTitle,
+                value = strings.activeCountFormat(activeSkillsPluginsCount),
+                onClick = onOpenSkillsPlugins,
+                modifier = Modifier.testTag("settings_skills_plugins_row"),
             )
             GroupDivider()
             SettingsValueRow(

@@ -1,6 +1,9 @@
 package com.example.office
 
 import android.content.Context
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -120,7 +123,8 @@ class OfficeCliExecutor(private val context: Context) {
         val ext = file.extension.lowercase()
         val md = when (ext) {
             "pdf" -> PdfEngine.readPages(context, file)
-            "txt", "md", "csv", "json", "xml", "log" -> file.readText()
+            "txt", "md", "csv", "json", "xml", "log", "html", "htm", "bas", "yml", "yaml" -> file.readText()
+            "png", "jpg", "jpeg", "webp", "bmp", "gif" -> "[Image file: ${file.name}, ${formatBytes(file.length())}]"
             else -> {
                 NativeOxideBridge.toMarkdown(file.absolutePath).getOrElse {
                     when (ext) {
@@ -415,7 +419,7 @@ class OfficeCliExecutor(private val context: Context) {
 
     private fun cmdPdf(workspaceDir: File, args: List<String>): CliResult {
         val sub = args.firstOrNull()?.lowercase()
-            ?: return CliResult(1, "", "Usage: office pdf <info|read|search|create|merge|split|format-a4> ...")
+            ?: return CliResult(1, "", "Usage: office pdf <info|read|search|extract-blocks|translate-overlay|create|from-images|merge|split|format-a4> ...")
         return when (sub) {
             "info" -> {
                 val file = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf info <file>"))
@@ -432,6 +436,45 @@ class OfficeCliExecutor(private val context: Context) {
                 val file = requireExistingFile(workspaceDir, args[1])
                 CliResult(0, PdfEngine.search(context, file, args.drop(2).joinToString(" ")))
             }
+            "extract-blocks" -> {
+                val file = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf extract-blocks <file.pdf> [--from 1] [--to 10]"))
+                val from = flagInt(args, "--from") ?: 1
+                val to = flagInt(args, "--to")
+                val blocks = PdfEngine.extractTextBlocks(context, file, from, to)
+                if (blocks.isEmpty()) {
+                    return CliResult(0, "(No extractable text blocks found in ${file.name}; pages may be scanned images.)")
+                }
+                val out = buildString {
+                    appendLine("Extracted ${blocks.size} text block(s) from ${file.name} (pass IDs to 'office pdf translate-overlay' to preserve images/covers/layout):")
+                    for (b in blocks) {
+                        val sizeStr = String.format(Locale.US, "%.1f", b.fontSize)
+                        appendLine("[${b.id}] page=${b.page} size=${sizeStr} bold=${b.isBold} | ${b.text}")
+                    }
+                }.trim()
+                CliResult(0, clipOutput(out, 36_000))
+            }
+            "translate-overlay", "overlay" -> {
+                if (args.size < 3) {
+                    return CliResult(1, "", "Usage: office pdf translate-overlay <src.pdf> <out.pdf> --blocks '{\"p2_b1\":\"Translated text\"}' [--blocks-file map.json]")
+                }
+                val srcFile = requireExistingFile(workspaceDir, args[1])
+                val outFile = resolveSafe(workspaceDir, args[2])
+                val rawJson = flagString(args, "--blocks")
+                    ?: flagString(args, "--json")
+                    ?: flagString(args, "--blocks-file")?.let { requireExistingFile(workspaceDir, it).readText() }
+                    ?: return CliResult(1, "", "Missing --blocks '<json>' or --blocks-file <path>")
+                val obj = Json.parseToJsonElement(rawJson).jsonObject
+                val map = LinkedHashMap<String, String>()
+                for ((k, v) in obj) {
+                    map[k] = v.jsonPrimitive.content
+                }
+                val count = PdfEngine.applyOverlayTranslations(context, srcFile, outFile, map)
+                CliResult(
+                    0,
+                    "Applied layout-preserving PDF overlay to $count block(s) -> ${outFile.name} (${formatBytes(outFile.length())}). Covers, illustrations, photos, and layouts were preserved.",
+                    touchedFiles = listOf(outFile),
+                )
+            }
             "create" -> {
                 val outName = args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf create <out.pdf> --md \"# Title...\" [--title \"Title\"]")
                 val outFile = resolveSafe(workspaceDir, outName)
@@ -440,6 +483,19 @@ class OfficeCliExecutor(private val context: Context) {
                 val title = flagString(args, "--title")
                 PdfEngine.createFromText(context, outFile, md, title)
                 CliResult(0, "Created PDF ${outFile.name} (${formatBytes(outFile.length())}).", touchedFiles = listOf(outFile))
+            }
+            "from-images" -> {
+                val outName = args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf from-images <out.pdf> --images \"img1.jpg,img2.png\" [--filter original|enhance|bw]")
+                val outFile = resolveSafe(workspaceDir, outName)
+                val imgsRaw = flagString(args, "--images") ?: return CliResult(1, "", "Missing --images comma-separated filenames")
+                val imgFiles = imgsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.map { requireExistingFile(workspaceDir, it) }
+                val filter = when ((flagString(args, "--filter") ?: "enhance").lowercase()) {
+                    "original", "none" -> ScanFilterMode.ORIGINAL
+                    "bw", "mono", "grayscale" -> ScanFilterMode.BW_SCAN
+                    else -> ScanFilterMode.DOCUMENT_ENHANCE
+                }
+                val pages = PdfEngine.createPdfFromImages(context, imgFiles, outFile, filterMode = filter, fitA4 = true)
+                CliResult(0, "Created PDF ${outFile.name} from $pages image(s) (${formatBytes(outFile.length())}).", touchedFiles = listOf(outFile))
             }
             "merge" -> {
                 val outName = flagString(args, "--out") ?: args.lastOrNull()
@@ -474,7 +530,8 @@ class OfficeCliExecutor(private val context: Context) {
     private fun extractTextUnified(file: File): String {
         return when (val ext = file.extension.lowercase()) {
             "pdf" -> PdfEngine.readPages(context, file)
-            "txt", "md", "csv", "json", "xml", "log" -> file.readText()
+            "txt", "md", "csv", "json", "xml", "log", "html", "htm", "bas", "yml", "yaml" -> file.readText()
+            "png", "jpg", "jpeg", "webp", "bmp", "gif" -> "[Image file: ${file.name}, ${formatBytes(file.length())}]"
             else -> {
                 NativeOxideBridge.extractText(file.absolutePath).getOrElse {
                     when (ext) {
@@ -535,7 +592,7 @@ class OfficeCliExecutor(private val context: Context) {
         - office docx create <out.docx> --md "..." [--preset official|contract|report|modern] [--header "..."] [--footer "..."]
         - office docx append <file> "<text>" | office docx format-a4 <file> | office docx mail-merge <tpl.docx> <data.xlsx>
         - office pptx slides <file> | office pptx create <out.pptx> --md "..." [--theme navy|minimal|dark|emerald|warm]
-        - office pdf info|read|search|create|merge|split|format-a4
+        - office pdf info|read|search|extract-blocks|translate-overlay|create|from-images|merge|split|format-a4
     """.trimIndent()
 
     companion object {

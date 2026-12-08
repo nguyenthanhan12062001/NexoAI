@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PushPin
@@ -106,6 +107,7 @@ fun DocumentsScreen(
     onDeleteDocument: (DocumentEntity) -> Unit,
     onOpenWorkspaceSheet: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenScanPdf: () -> Unit = {},
     onImportFabPositioned: (Rect) -> Unit = {},
 ) {
     val colors = LocalNexoColors.current
@@ -553,7 +555,27 @@ fun DocumentsScreen(
                 )
             }
 
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(10.dp))
+
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(colors.surfaceElevated)
+                    .border(1.dp, colors.border, CircleShape)
+                    .clickable(onClick = onOpenScanPdf)
+                    .testTag("docs_scan_pdf_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.DocumentScanner,
+                    contentDescription = strings.scanPdfTitle,
+                    tint = colors.accentSecondary,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+
+            Spacer(Modifier.width(10.dp))
 
             Box(
                 contentAlignment = Alignment.Center,

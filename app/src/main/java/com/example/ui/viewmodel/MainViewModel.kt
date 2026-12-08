@@ -3,7 +3,9 @@ package com.example.ui.viewmodel
 import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -16,16 +18,21 @@ import com.example.data.AppSettings
 import com.example.data.ChatBackgroundPreset
 import com.example.data.FallbackRule
 import com.example.data.FontScalePreset
+import com.example.data.ImportedExtensionResult
 import com.example.data.db.ChatMessageEntity
 import com.example.data.db.ChatSessionEntity
 import com.example.data.db.DocumentEntity
 import com.example.data.db.MemoryNoteEntity
+import com.example.data.db.PluginEntity
+import com.example.data.db.SkillEntity
 import com.example.data.db.WorkspaceEntity
 import com.example.llm.CatalogModel
 import com.example.llm.KiloCatalogService
+import com.example.office.KotlinOoxmlEngine
 import com.example.office.OfficeCliExecutor
 import com.example.office.PdfEngine
 import com.example.office.PptxProEngine
+import com.example.office.ScanFilterMode
 import com.example.office.SlidePreviewCard
 import com.example.ui.i18n.appStringsFor
 import com.example.update.DownloadProgress
@@ -73,7 +80,14 @@ data class DocumentPreviewState(
     val isLoading: Boolean = true,
     val textContent: String = "",
     val pdfPages: List<Bitmap> = emptyList(),
+    val totalPdfPages: Int = 0,
     val slideCards: List<SlidePreviewCard> = emptyList(),
+    val imageBitmap: Bitmap? = null,
+    val imageDimensions: Pair<Int, Int>? = null,
+    val spreadsheetSheets: List<KotlinOoxmlEngine.SpreadsheetSheetPreview> = emptyList(),
+    val codeLanguage: String? = null,
+    val isRawTextOrCode: Boolean = false,
+    val isBinaryMetadataOnly: Boolean = false,
     val initialPage: Int = 1,
     val sheetFilter: String? = null,
     val error: String? = null,
@@ -99,6 +113,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val workspaceRepo = app.workspaceRepository
     private val chatRepo = app.chatRepository
     private val memoryRepo = app.memoryRepository
+    private val skillPluginRepo = app.skillPluginRepository
     private val ragRepo = app.documentRagRepository
     private val catalogService = app.kiloCatalogService
     private val agentEngine = app.agentEngine
@@ -120,6 +135,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val memories: StateFlow<List<MemoryNoteEntity>> = memoryRepo.observeAllMemories()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val skills: StateFlow<List<SkillEntity>> = skillPluginRepo.observeSkills()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val plugins: StateFlow<List<PluginEntity>> = skillPluginRepo.observePlugins()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val sessions: StateFlow<List<ChatSessionEntity>> = activeWorkspace.flatMapLatest { ws ->
@@ -191,6 +212,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _showModelPicker = MutableStateFlow(false)
     val showModelPicker: StateFlow<Boolean> = _showModelPicker.asStateFlow()
 
+    private val _showScanToPdf = MutableStateFlow(false)
+    val showScanToPdf: StateFlow<Boolean> = _showScanToPdf.asStateFlow()
+
+    private val _isCreatingScanPdf = MutableStateFlow(false)
+    val isCreatingScanPdf: StateFlow<Boolean> = _isCreatingScanPdf.asStateFlow()
+
+    private val _showSkillsPluginsDialog = MutableStateFlow(false)
+    val showSkillsPluginsDialog: StateFlow<Boolean> = _showSkillsPluginsDialog.asStateFlow()
+
     private val _previewState = MutableStateFlow<DocumentPreviewState?>(null)
     val previewState: StateFlow<DocumentPreviewState?> = _previewState.asStateFlow()
 
@@ -217,6 +247,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
+            runCatching { skillPluginRepo.ensureBuiltInSeeds() }
             val def = workspaceRepo.ensureDefaultWorkspace()
             val cur = settingsRepo.getSnapshot()
             val all = workspaces.value
@@ -253,6 +284,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openModelPicker(open: Boolean) {
         _showModelPicker.value = open
+    }
+
+    fun openScanToPdf(open: Boolean) {
+        _showScanToPdf.value = open
+    }
+
+    fun openSkillsPlugins(open: Boolean) {
+        _showSkillsPluginsDialog.value = open
     }
 
     fun setDocSearchQuery(q: String) {
@@ -552,6 +591,167 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // -------------------------------------------------------------------------
+    // Scan Images to PDF
+    // -------------------------------------------------------------------------
+
+    fun createPdfFromScanImages(
+        imageFiles: List<File>,
+        rotationsDeg: List<Int>,
+        filterMode: ScanFilterMode,
+        outputFileName: String,
+        openChatAfter: Boolean,
+    ) {
+        if (imageFiles.isEmpty() || _isCreatingScanPdf.value) return
+        viewModelScope.launch {
+            _isCreatingScanPdf.value = true
+            try {
+                val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+                val wsDir = workspaceRepo.workspaceDir(ws.id)
+                val safeRawName = outputFileName.trim()
+                    .replace(Regex("""[\\/:*?"<>|]"""), "_")
+                    .ifBlank { "Scan.pdf" }
+                    .let { if (it.endsWith(".pdf", true)) it else "$it.pdf" }
+
+                var targetFile = File(wsDir, safeRawName)
+                if (targetFile.exists()) {
+                    val stem = safeRawName.substringBeforeLast('.')
+                    var idx = 1
+                    while (targetFile.exists()) {
+                        targetFile = File(wsDir, "${stem}_$idx.pdf")
+                        idx++
+                    }
+                }
+
+                withContext(Dispatchers.IO) {
+                    PdfEngine.createPdfFromImages(
+                        context = app,
+                        imageFiles = imageFiles,
+                        outFile = targetFile,
+                        rotationsDeg = rotationsDeg,
+                        filterMode = filterMode,
+                        fitA4 = true,
+                    )
+                }
+
+                val synced = workspaceRepo.syncWorkspaceFiles(ws.id, markNewAsAi = false)
+                val createdDoc = synced.firstOrNull { it.fileName.equals(targetFile.name, ignoreCase = true) }
+                if (createdDoc != null) {
+                    launch(Dispatchers.IO) { runCatching { ragRepo.ensureIndexed(createdDoc) } }
+                }
+                withContext(Dispatchers.IO) {
+                    imageFiles.forEach { f ->
+                        if (f.absolutePath.startsWith(app.cacheDir.absolutePath)) {
+                            runCatching { f.delete() }
+                        }
+                    }
+                }
+
+                _showScanToPdf.value = false
+                val strings = appStringsFor(settings.value.appLanguage)
+                _statusToast.value = strings.scanSuccessToast(targetFile.name)
+
+                if (openChatAfter && createdDoc != null) {
+                    openNewChatWithDocsInternal(ws, listOf(createdDoc))
+                }
+            } catch (t: Throwable) {
+                _statusToast.value = t.message ?: "Scan to PDF failed"
+            } finally {
+                _isCreatingScanPdf.value = false
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Skills & Plugins CRUD + Import
+    // -------------------------------------------------------------------------
+
+    fun toggleSkill(id: String, enabled: Boolean) {
+        viewModelScope.launch { skillPluginRepo.toggleSkill(id, enabled) }
+    }
+
+    fun saveSkill(
+        id: String?,
+        name: String,
+        description: String,
+        promptInstructions: String,
+        triggerHint: String,
+    ) {
+        viewModelScope.launch {
+            skillPluginRepo.saveSkill(
+                id = id,
+                name = name,
+                description = description,
+                promptInstructions = promptInstructions,
+                triggerHint = triggerHint,
+            )
+            _statusToast.value = name
+        }
+    }
+
+    fun deleteSkill(id: String) {
+        viewModelScope.launch { skillPluginRepo.deleteSkill(id) }
+    }
+
+    fun togglePlugin(id: String, enabled: Boolean) {
+        viewModelScope.launch { skillPluginRepo.togglePlugin(id, enabled) }
+    }
+
+    fun savePlugin(
+        id: String?,
+        name: String,
+        description: String,
+        baseUrl: String,
+        method: String,
+        headersJson: String,
+        defaultParamsJson: String,
+    ) {
+        viewModelScope.launch {
+            skillPluginRepo.savePlugin(
+                id = id,
+                name = name,
+                description = description,
+                baseUrl = baseUrl,
+                method = method,
+                headersJson = headersJson,
+                defaultParamsJson = defaultParamsJson,
+            )
+            _statusToast.value = name
+        }
+    }
+
+    fun deletePlugin(id: String) {
+        viewModelScope.launch { skillPluginRepo.deletePlugin(id) }
+    }
+
+    fun importSkillOrPluginFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val resolver = app.contentResolver
+                    var fileName = "extension.md"
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0) fileName = cursor.getString(idx) ?: fileName
+                        }
+                    }
+                    val rawText = resolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        ?: throw IllegalStateException("Cannot read selected file")
+                    skillPluginRepo.importFromFileContent(fileName, rawText).getOrThrow()
+                }
+            }
+            res.onSuccess { imported ->
+                _statusToast.value = when (imported) {
+                    is ImportedExtensionResult.SkillsImported -> imported.items.joinToString { it.name }
+                    is ImportedExtensionResult.PluginsImported -> imported.items.joinToString { it.name }
+                }
+            }.onFailure { err ->
+                _statusToast.value = err.message ?: "Import failed"
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Chat actions & mid-conversation model switching
     // -------------------------------------------------------------------------
 
@@ -780,51 +980,171 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     val wsDir = workspaceRepo.workspaceDir(doc.workspaceId)
-                    if (doc.extension.equals("pdf", true)) {
-                        val pagesToRender = maxOf(10, targetPage + 2)
-                        val pages = PdfEngine.renderPreviewPages(file, maxPages = pagesToRender, targetWidthPx = 1080)
-                        val text = PdfEngine.readPages(app, file, 1, maxOf(5, targetPage))
-                        DocumentPreviewState(
-                            document = doc,
-                            isLoading = false,
-                            textContent = text,
-                            pdfPages = pages,
-                            initialPage = targetPage,
-                        )
-                    } else if (doc.extension.equals("pptx", true)) {
-                        val slides = PptxProEngine.parsePptxForPreview(file)
-                        val cliRes = cliExecutor.execute("office markdown \"${doc.fileName}\"", wsDir)
-                        val txt = if (cliRes.exitCode == 0) cliRes.stdout else cliRes.stderr
-                        DocumentPreviewState(
-                            document = doc,
-                            isLoading = false,
-                            textContent = txt,
-                            slideCards = slides,
-                        )
-                    } else if (!sheetFilter.isNullOrBlank() && (doc.extension.equals("xlsx", true) || doc.extension.equals("xlsm", true))) {
-                        val cliRes = cliExecutor.execute("office xlsx read \"${doc.fileName}\" --sheet \"${sheetFilter}\"", wsDir)
-                        val txt = if (cliRes.exitCode == 0) cliRes.stdout else cliRes.stderr
-                        DocumentPreviewState(
-                            document = doc,
-                            isLoading = false,
-                            textContent = txt,
-                            sheetFilter = sheetFilter,
-                        )
-                    } else {
-                        val cliRes = cliExecutor.execute("office markdown \"${doc.fileName}\"", wsDir)
-                        val txt = if (cliRes.exitCode == 0) cliRes.stdout else cliRes.stderr
-                        DocumentPreviewState(doc, isLoading = false, textContent = txt)
+                    val ext = doc.extension.lowercase()
+                    when {
+                        ext == "pdf" -> {
+                            val totalPages = PdfEngine.getPageCount(file)
+                            val pagesToRender = maxOf(20, targetPage + 2).let { wanted ->
+                                if (totalPages > 0) minOf(wanted, totalPages) else wanted
+                            }
+                            val pages = PdfEngine.renderPreviewPages(file, maxPages = pagesToRender, targetWidthPx = 1080)
+                            val text = PdfEngine.readPages(app, file, 1, maxOf(5, targetPage))
+                            DocumentPreviewState(
+                                document = doc,
+                                isLoading = false,
+                                textContent = text,
+                                pdfPages = pages,
+                                totalPdfPages = if (totalPages > 0) totalPages else pages.size,
+                                initialPage = targetPage,
+                            )
+                        }
+                        ext in setOf("png", "jpg", "jpeg", "webp", "bmp", "gif") -> {
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeFile(file.absolutePath, bounds)
+                            val bmp = PdfEngine.decodeAndProcessScanBitmap(
+                                file = file,
+                                extraRotateDeg = 0,
+                                filterMode = ScanFilterMode.ORIGINAL,
+                                maxDim = 2048,
+                            ) ?: throw IllegalStateException("Cannot decode image")
+                            val dims = if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                                bounds.outWidth to bounds.outHeight
+                            } else {
+                                bmp.width to bmp.height
+                            }
+                            DocumentPreviewState(
+                                document = doc,
+                                isLoading = false,
+                                imageBitmap = bmp,
+                                imageDimensions = dims,
+                            )
+                        }
+                        ext == "pptx" -> {
+                            val slides = PptxProEngine.parsePptxForPreview(file)
+                            val cliRes = cliExecutor.execute("office markdown \"${doc.fileName}\"", wsDir)
+                            val txt = if (cliRes.exitCode == 0) cliRes.stdout else cliRes.stderr
+                            DocumentPreviewState(
+                                document = doc,
+                                isLoading = false,
+                                textContent = txt,
+                                slideCards = slides,
+                            )
+                        }
+                        ext == "xlsx" || ext == "xlsm" -> {
+                            val structured = runCatching {
+                                KotlinOoxmlEngine.readXlsxStructured(file, sheetSelector = sheetFilter, maxRows = 250)
+                            }.getOrDefault(emptyList())
+                            val cliRes = if (!sheetFilter.isNullOrBlank()) {
+                                cliExecutor.execute("office xlsx read \"${doc.fileName}\" --sheet \"${sheetFilter}\"", wsDir)
+                            } else {
+                                cliExecutor.execute("office markdown \"${doc.fileName}\"", wsDir)
+                            }
+                            val txt = if (cliRes.exitCode == 0) cliRes.stdout else cliRes.stderr
+                            DocumentPreviewState(
+                                document = doc,
+                                isLoading = false,
+                                textContent = txt,
+                                spreadsheetSheets = structured,
+                                sheetFilter = sheetFilter,
+                            )
+                        }
+                        ext == "csv" || ext == "tsv" -> {
+                            val rawText = runCatching { file.readText().take(180_000) }.getOrDefault("")
+                            val delimiter = if (ext == "tsv") '\t' else ','
+                            val parsedRows = parseDelimitedTable(rawText, delimiter, maxRows = 250)
+                            val sheet = KotlinOoxmlEngine.SpreadsheetSheetPreview(
+                                name = doc.fileName,
+                                rows = parsedRows,
+                            )
+                            DocumentPreviewState(
+                                document = doc,
+                                isLoading = false,
+                                textContent = rawText,
+                                spreadsheetSheets = if (parsedRows.isNotEmpty()) listOf(sheet) else emptyList(),
+                                isRawTextOrCode = true,
+                            )
+                        }
+                        ext in setOf(
+                            "txt", "md", "markdown", "json", "xml", "html", "htm",
+                            "bas", "vba", "kt", "kts", "py", "rs", "js", "ts", "tsx",
+                            "jsx", "yml", "yaml", "sql", "sh", "log", "ini", "cfg", "toml",
+                        ) -> {
+                            val rawText = runCatching { file.readText().take(180_000) }.getOrDefault("")
+                            val codeLang = if (ext in setOf("md", "markdown", "txt")) null else ext.uppercase()
+                            DocumentPreviewState(
+                                document = doc,
+                                isLoading = false,
+                                textContent = rawText,
+                                codeLanguage = codeLang,
+                                isRawTextOrCode = true,
+                            )
+                        }
+                        else -> {
+                            val cliRes = cliExecutor.execute("office markdown \"${doc.fileName}\"", wsDir)
+                            val txt = if (cliRes.exitCode == 0) cliRes.stdout.trim() else ""
+                            if (txt.isNotBlank()) {
+                                DocumentPreviewState(doc, isLoading = false, textContent = txt)
+                            } else {
+                                DocumentPreviewState(
+                                    document = doc,
+                                    isLoading = false,
+                                    isBinaryMetadataOnly = true,
+                                )
+                            }
+                        }
                     }
-                }.getOrElse {
+                }.getOrElse { err ->
                     DocumentPreviewState(
                         document = doc,
                         isLoading = false,
-                        error = it.message ?: "Preview failed",
+                        error = err.message ?: "Preview failed",
                     )
                 }
             }
             _previewState.value = result
         }
+    }
+
+    private fun parseDelimitedTable(raw: String, delimiter: Char, maxRows: Int = 250): List<List<String>> {
+        val rows = mutableListOf<List<String>>()
+        val currentRow = mutableListOf<String>()
+        val cell = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        while (i < raw.length && rows.size < maxRows) {
+            val ch = raw[i]
+            when {
+                ch == '"' -> {
+                    if (inQuotes && i + 1 < raw.length && raw[i + 1] == '"') {
+                        cell.append('"')
+                        i++
+                    } else {
+                        inQuotes = !inQuotes
+                    }
+                }
+                ch == delimiter && !inQuotes -> {
+                    currentRow.add(cell.toString().trim())
+                    cell.setLength(0)
+                }
+                (ch == '\n' || ch == '\r') && !inQuotes -> {
+                    if (ch == '\r' && i + 1 < raw.length && raw[i + 1] == '\n') i++
+                    currentRow.add(cell.toString().trim())
+                    cell.setLength(0)
+                    if (currentRow.any { it.isNotEmpty() }) {
+                        rows.add(currentRow.toList())
+                    }
+                    currentRow.clear()
+                }
+                else -> cell.append(ch)
+            }
+            i++
+        }
+        if (cell.isNotEmpty() || currentRow.isNotEmpty()) {
+            currentRow.add(cell.toString().trim())
+            if (currentRow.any { it.isNotEmpty() }) rows.add(currentRow.toList())
+        }
+        val maxCols = rows.maxOfOrNull { it.size } ?: 0
+        return if (maxCols == 0) emptyList() else rows.map { r -> (0 until maxCols).map { r.getOrElse(it) { "" } } }
     }
 
     fun openFileByNameInActiveWorkspace(rawTarget: String) {

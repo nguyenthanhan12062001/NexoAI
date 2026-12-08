@@ -451,6 +451,33 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
                                         }
                                     },
                                 )
+                                add(
+                                    buildJsonObject {
+                                        put("name", "plugin_call")
+                                        put(
+                                            "description",
+                                            "Invoke an enabled HTTP/REST Plugin listed in [ACTIVE_PLUGINS] using its plugin_id and optional params/path_suffix.",
+                                        )
+                                        putJsonObject("parameters") {
+                                            put("type", "OBJECT")
+                                            putJsonObject("properties") {
+                                                putJsonObject("plugin_id") {
+                                                    put("type", "STRING")
+                                                    put("description", "Exact ID of the enabled plugin from [ACTIVE_PLUGINS]")
+                                                }
+                                                putJsonObject("path_suffix") {
+                                                    put("type", "STRING")
+                                                    put("description", "Optional relative path suffix appended to plugin baseUrl")
+                                                }
+                                                putJsonObject("params") {
+                                                    put("type", "OBJECT")
+                                                    put("description", "Key-value parameters for {{placeholder}} URL substitution, query params (GET), or JSON body (POST)")
+                                                }
+                                            }
+                                            putJsonArray("required") { add(JsonPrimitive("plugin_id")) }
+                                        }
+                                    },
+                                )
                             }
                         },
                     )
@@ -733,6 +760,36 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
                                     }
                                 }
                                 putJsonArray("required") { add(JsonPrimitive("url")) }
+                            }
+                        }
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        put("type", "function")
+                        putJsonObject("function") {
+                            put("name", "plugin_call")
+                            put(
+                                "description",
+                                "Execute an enabled HTTP/REST Plugin listed under [ACTIVE_PLUGINS] by passing its plugin_id and parameters.",
+                            )
+                            putJsonObject("parameters") {
+                                put("type", "object")
+                                putJsonObject("properties") {
+                                    putJsonObject("plugin_id") {
+                                        put("type", "string")
+                                        put("description", "Plugin ID from [ACTIVE_PLUGINS]")
+                                    }
+                                    putJsonObject("path_suffix") {
+                                        put("type", "string")
+                                        put("description", "Optional path appended to baseUrl")
+                                    }
+                                    putJsonObject("params") {
+                                        put("type", "object")
+                                        put("description", "Key-value parameters for {{placeholder}} substitution, query string, or JSON body")
+                                    }
+                                }
+                                putJsonArray("required") { add(JsonPrimitive("plugin_id")) }
                             }
                         }
                     },

@@ -143,3 +143,58 @@ interface DocumentChunkDao {
     @Query("DELETE FROM document_chunks WHERE documentId = :documentId")
     suspend fun deleteForDocument(documentId: String)
 }
+
+@Dao
+interface SkillDao {
+    @Query("SELECT * FROM skills ORDER BY isBuiltIn DESC, updatedAt DESC")
+    fun observeAll(): Flow<List<SkillEntity>>
+
+    @Query("SELECT * FROM skills ORDER BY isBuiltIn DESC, updatedAt DESC")
+    suspend fun getAll(): List<SkillEntity>
+
+    @Query("SELECT * FROM skills WHERE isEnabled = 1 ORDER BY isBuiltIn DESC, updatedAt DESC")
+    suspend fun getEnabled(): List<SkillEntity>
+
+    @Query("SELECT * FROM skills WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): SkillEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(skill: SkillEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnore(skills: List<SkillEntity>)
+
+    @Query("UPDATE skills SET isEnabled = :enabled, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun setEnabled(id: String, enabled: Boolean, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM skills WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface PluginDao {
+    @Query("SELECT * FROM plugins ORDER BY isBuiltIn DESC, updatedAt DESC")
+    fun observeAll(): Flow<List<PluginEntity>>
+
+    @Query("SELECT * FROM plugins ORDER BY isBuiltIn DESC, updatedAt DESC")
+    suspend fun getAll(): List<PluginEntity>
+
+    @Query("SELECT * FROM plugins WHERE isEnabled = 1 ORDER BY isBuiltIn DESC, updatedAt DESC")
+    suspend fun getEnabled(): List<PluginEntity>
+
+    @Query("SELECT * FROM plugins WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): PluginEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(plugin: PluginEntity)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIgnore(plugins: List<PluginEntity>)
+
+    @Query("UPDATE plugins SET isEnabled = :enabled, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun setEnabled(id: String, enabled: Boolean, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM plugins WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+

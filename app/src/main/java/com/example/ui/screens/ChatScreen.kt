@@ -58,8 +58,10 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloseFullscreen
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Menu
@@ -186,6 +188,9 @@ fun ChatScreen(
     onOpenSettings: () -> Unit,
     onOpenFileByName: (String) -> Unit,
     onOpenDocumentsTab: () -> Unit,
+    activeSkillsPluginsCount: Int = 0,
+    onOpenSkillsPlugins: () -> Unit = {},
+    onOpenScanPdf: () -> Unit = {},
     onDrawerOpenChanged: (Boolean) -> Unit = {},
     onModelPillPositioned: (Rect) -> Unit = {},
     onWorkspaceChipPositioned: (Rect) -> Unit = {},
@@ -540,6 +545,63 @@ fun ChatScreen(
                     )
                 }
 
+                // Skills & Plugins pill
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(
+                            if (activeSkillsPluginsCount > 0) colors.accentPrimary.copy(alpha = 0.14f)
+                            else colors.surface,
+                        )
+                        .border(
+                            1.dp,
+                            if (activeSkillsPluginsCount > 0) colors.accentPrimary.copy(alpha = 0.45f) else colors.border,
+                            CircleShape,
+                        )
+                        .clickable(onClick = onOpenSkillsPlugins)
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .testTag("chat_skills_chip"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Extension,
+                        contentDescription = strings.skillsPluginsTitle,
+                        tint = colors.accentSecondary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "${strings.skillsTabLabel} ($activeSkillsPluginsCount)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textPrimary,
+                    )
+                }
+
+                // Scan Images -> PDF quick chip
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.surface)
+                        .border(1.dp, colors.border, CircleShape)
+                        .clickable(onClick = onOpenScanPdf)
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .testTag("chat_scan_pdf_chip"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DocumentScanner,
+                        contentDescription = strings.scanPdfTitle,
+                        tint = colors.accentSecondary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = strings.scanPdfAction,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.textPrimary,
+                    )
+                }
+
                 attachedDocs.forEach { doc ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -669,6 +731,11 @@ fun ChatScreen(
                                 onClick = {
                                     onSendMessage("Soạn thảo một báo cáo tổng hợp chuyên nghiệp và xuất thành file DOCX trong workspace.")
                                 },
+                            )
+                            SuggestionChipButton(
+                                icon = Icons.Rounded.DocumentScanner,
+                                label = strings.scanPdfAction,
+                                onClick = onOpenScanPdf,
                             )
                             SuggestionChipButton(
                                 icon = Icons.Rounded.MoreHoriz,

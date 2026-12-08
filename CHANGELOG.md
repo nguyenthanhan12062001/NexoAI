@@ -4,6 +4,9 @@
 
 ## Kênh Chính Thức (Stable)
 
+### v1.2.0 (versionCode: 5) — 2026-12-08
+- NexoAI v1.2.0: Sửa lỗi font tiếng Việt PDF & dịch PDF giữ nguyên layout gốc (overlay), Scan ảnh sang PDF A4 (Camera/Thư viện, lọc rõ tài liệu, xoay, sắp xếp), hệ thống Skills & API Plugins tùy biến, trình xem trước đa định dạng (Zoom ảnh, bảng XLSX/CSV nhiều sheet, PDF jump/zoom, Code line-numbers).
+
 ### v1.1.0 (versionCode: 3) — 2026-12-08
 - NexoAI v1.1.0: Slide 16:9 đa theme & bố cục, Word chuẩn mẫu hành chính + Mail Merge, Excel đa sheet + kiểm tra công thức + biểu đồ + VBA .bas, PDF bảng biểu, so sánh tài liệu, đọc ảnh hóa đơn/scan, tự học phong cách & thói quen người dùng, sửa lỗi GitHub Release workflow.
 

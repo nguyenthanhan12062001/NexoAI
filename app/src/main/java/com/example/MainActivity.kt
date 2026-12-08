@@ -55,6 +55,7 @@ import com.example.ui.components.DiscoveryTarget
 import com.example.ui.components.FloatingPillNav
 import com.example.ui.components.ModelPickerSheet
 import com.example.ui.components.OnboardingAndDiscoveryOverlay
+import com.example.ui.components.ScanToPdfDialog
 import com.example.ui.components.WorkspaceSheet
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.i18n.appStringsFor
@@ -62,6 +63,7 @@ import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.DocumentPreviewDialog
 import com.example.ui.screens.DocumentsScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.SkillsPluginsDialog
 import com.example.ui.theme.NexoTheme
 import com.example.ui.viewmodel.MainTab
 import com.example.ui.viewmodel.MainViewModel
@@ -105,6 +107,14 @@ class MainActivity : ComponentActivity() {
             val showOnboarding by vm.showOnboarding.collectAsStateWithLifecycle()
             val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
             val pendingSharedComposerText by vm.pendingSharedComposerText.collectAsStateWithLifecycle()
+            val skills by vm.skills.collectAsStateWithLifecycle()
+            val plugins by vm.plugins.collectAsStateWithLifecycle()
+            val showScanToPdf by vm.showScanToPdf.collectAsStateWithLifecycle()
+            val isCreatingScanPdf by vm.isCreatingScanPdf.collectAsStateWithLifecycle()
+            val showSkillsPluginsDialog by vm.showSkillsPluginsDialog.collectAsStateWithLifecycle()
+            val activeSkillsPluginsCount = remember(skills, plugins) {
+                skills.count { it.isEnabled } + plugins.count { it.isEnabled }
+            }
 
             var isChatDrawerOpen by remember { mutableStateOf(false) }
             val isImeVisible = WindowInsets.isImeVisible
@@ -187,6 +197,8 @@ class MainActivity : ComponentActivity() {
                                          onSelectAiStylePreset = vm::setAiStylePreset,
                                          onSaveCustomInstructions = vm::setCustomInstructions,
                                          onToggleAdaptiveLearning = vm::setAdaptiveLearningEnabled,
+                                        activeSkillsPluginsCount = activeSkillsPluginsCount,
+                                        onOpenSkillsPlugins = { vm.openSkillsPlugins(true) },
                                         onWipeAllData = vm::wipeAllLocalData,
                                     )
                                 }
@@ -256,6 +268,9 @@ class MainActivity : ComponentActivity() {
                                                 onOpenSettings = { vm.openSettings(true) },
                                                 onOpenFileByName = vm::openFileByNameInActiveWorkspace,
                                                 onOpenDocumentsTab = { vm.selectTab(MainTab.DOCUMENTS) },
+                                                activeSkillsPluginsCount = activeSkillsPluginsCount,
+                                                onOpenSkillsPlugins = { vm.openSkillsPlugins(true) },
+                                                onOpenScanPdf = { vm.openScanToPdf(true) },
                                                 onDrawerOpenChanged = { open -> isChatDrawerOpen = open },
                                                 onModelPillPositioned = { rect ->
                                                     targetBounds[DiscoveryTarget.MODEL_PILL] = rect
@@ -288,6 +303,7 @@ class MainActivity : ComponentActivity() {
                                                 onDeleteDocument = vm::deleteDocument,
                                                 onOpenWorkspaceSheet = { vm.openWorkspaceSheet(true) },
                                                 onOpenSettings = { vm.openSettings(true) },
+                                                onOpenScanPdf = { vm.openScanToPdf(true) },
                                                 onImportFabPositioned = { rect ->
                                                     targetBounds[DiscoveryTarget.DOCS_IMPORT_FAB] = rect
                                                 },
@@ -330,6 +346,31 @@ class MainActivity : ComponentActivity() {
                                 onDismiss = vm::closePreview,
                                 onOpenExternal = { launchFileIntent(preview.document, isViewAction = true) },
                                 onShare = { launchFileIntent(preview.document, isViewAction = false) },
+                            )
+                        }
+
+                        if (showScanToPdf) {
+                            ScanToPdfDialog(
+                                isCreating = isCreatingScanPdf,
+                                onDismiss = { vm.openScanToPdf(false) },
+                                onCreatePdf = { files, rotations, filter, fileName, openChatAfter ->
+                                    vm.createPdfFromScanImages(files, rotations, filter, fileName, openChatAfter)
+                                },
+                            )
+                        }
+
+                        if (showSkillsPluginsDialog) {
+                            SkillsPluginsDialog(
+                                skills = skills,
+                                plugins = plugins,
+                                onDismiss = { vm.openSkillsPlugins(false) },
+                                onToggleSkill = vm::toggleSkill,
+                                onSaveSkill = vm::saveSkill,
+                                onDeleteSkill = vm::deleteSkill,
+                                onTogglePlugin = vm::togglePlugin,
+                                onSavePlugin = vm::savePlugin,
+                                onDeletePlugin = vm::deletePlugin,
+                                onImportFileUri = vm::importSkillOrPluginFromUri,
                             )
                         }
 

@@ -1,46 +1,78 @@
 package com.example.ui.screens
 
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.TableChart
+import androidx.compose.material.icons.rounded.ZoomIn
+import androidx.compose.material.icons.rounded.ZoomOut
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,11 +80,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.office.KotlinOoxmlEngine
+import com.example.office.OfficeCliExecutor
 import com.example.office.SlidePreviewCard
+import com.example.ui.components.DocumentTypeBadge
 import com.example.ui.components.MarkdownText
+import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.LocalNexoColors
 import com.example.ui.theme.NexoDanger
 import com.example.ui.viewmodel.DocumentPreviewState
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
 fun DocumentPreviewDialog(
@@ -67,12 +105,16 @@ fun DocumentPreviewDialog(
     ) {
         BackHandler { onDismiss() }
         val colors = LocalNexoColors.current
+        val strings = LocalAppStrings.current
+        val clipboard = LocalClipboardManager.current
+        val context = LocalContext.current
 
         Surface(
             color = colors.bg,
             modifier = Modifier.fillMaxSize(),
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
+                // Header
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
@@ -80,10 +122,13 @@ fun DocumentPreviewDialog(
                         .background(colors.surface)
                         .padding(horizontal = 8.dp, vertical = 10.dp),
                 ) {
-                    IconButton(onClick = onDismiss) {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("preview_close_button"),
+                    ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Đóng xem trước",
+                            contentDescription = strings.closeLabel,
                             tint = colors.textPrimary,
                         )
                     }
@@ -97,31 +142,56 @@ fun DocumentPreviewDialog(
                         )
                         val subBadge = when {
                             !state.sheetFilter.isNullOrBlank() -> "Sheet: ${state.sheetFilter}"
+                            state.spreadsheetSheets.isNotEmpty() -> "${state.spreadsheetSheets.size} sheet(s) • ${OfficeCliExecutor.formatBytes(state.document.sizeBytes)}"
                             state.slideCards.isNotEmpty() -> "${state.slideCards.size} slides (16:9)"
-                            state.pdfPages.isNotEmpty() && state.initialPage > 1 -> "Trang ${state.initialPage}"
-                            else -> null
+                            state.imageDimensions != null -> "${state.imageDimensions.first} × ${state.imageDimensions.second} px • ${OfficeCliExecutor.formatBytes(state.document.sizeBytes)}"
+                            state.pdfPages.isNotEmpty() -> {
+                                val totalStr = if (state.totalPdfPages > state.pdfPages.size) "${state.pdfPages.size}/${state.totalPdfPages}" else "${state.pdfPages.size}"
+                                if (state.initialPage > 1) "Trang ${state.initialPage} ($totalStr)" else "$totalStr trang"
+                            }
+                            state.codeLanguage != null -> "${state.codeLanguage} • ${OfficeCliExecutor.formatBytes(state.document.sizeBytes)}"
+                            else -> OfficeCliExecutor.formatBytes(state.document.sizeBytes)
                         }
-                        if (subBadge != null) {
-                            Text(
-                                text = subBadge,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.accentSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                        Text(
+                            text = subBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.accentSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (state.textContent.isNotBlank() && state.pdfPages.isEmpty() && state.imageBitmap == null) {
+                        IconButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(state.textContent))
+                                Toast.makeText(context, strings.copiedToast, Toast.LENGTH_SHORT).show()
+                            },
+                            modifier = Modifier.testTag("preview_copy_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = strings.copyLabel,
+                                tint = colors.textPrimary,
                             )
                         }
                     }
-                    IconButton(onClick = onOpenExternal) {
+                    IconButton(
+                        onClick = onOpenExternal,
+                        modifier = Modifier.testTag("preview_open_external_button"),
+                    ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                            contentDescription = "Mở bằng ứng dụng ngoài",
+                            contentDescription = strings.menuOpenExternal,
                             tint = colors.accentSecondary,
                         )
                     }
-                    IconButton(onClick = onShare) {
+                    IconButton(
+                        onClick = onShare,
+                        modifier = Modifier.testTag("preview_share_button"),
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.Share,
-                            contentDescription = "Chia sẻ tài liệu",
+                            contentDescription = strings.menuShare,
                             tint = colors.textPrimary,
                         )
                     }
@@ -132,7 +202,7 @@ fun DocumentPreviewDialog(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .padding(14.dp),
+                        .padding(12.dp),
                 ) {
                     when {
                         state.isLoading -> {
@@ -144,6 +214,9 @@ fun DocumentPreviewDialog(
                                 color = NexoDanger,
                                 style = MaterialTheme.typography.bodyLarge,
                             )
+                        }
+                        state.imageBitmap != null -> {
+                            ZoomableImageViewer(state = state)
                         }
                         state.slideCards.isNotEmpty() -> {
                             LazyColumn(
@@ -168,57 +241,624 @@ fun DocumentPreviewDialog(
                             }
                         }
                         state.pdfPages.isNotEmpty() -> {
-                            val targetIdx = (state.initialPage - 1).coerceIn(0, (state.pdfPages.size - 1).coerceAtLeast(0))
-                            val pdfListState = rememberLazyListState(initialFirstVisibleItemIndex = targetIdx)
-                            LaunchedEffect(state.document.id, state.initialPage, state.pdfPages.size) {
-                                if (targetIdx in state.pdfPages.indices) {
-                                    pdfListState.scrollToItem(targetIdx)
-                                }
-                            }
-                            LazyColumn(
-                                state = pdfListState,
-                                verticalArrangement = Arrangement.spacedBy(12.dp),
-                                modifier = Modifier.fillMaxSize(),
-                            ) {
-                                itemsIndexed(state.pdfPages) { index, bmp ->
-                                    val isCited = index + 1 == state.initialPage && state.initialPage > 1
-                                    Column {
-                                        Text(
-                                            text = "Trang ${index + 1}" + if (isCited) " •" else "",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = if (isCited) FontWeight.Bold else FontWeight.Normal,
-                                            color = if (isCited) colors.accentSecondary else colors.textSecondary,
-                                            modifier = Modifier.padding(bottom = 4.dp),
+                            PdfPreviewViewer(state = state)
+                        }
+                        state.spreadsheetSheets.isNotEmpty() -> {
+                            SpreadsheetPreviewViewer(state = state)
+                        }
+                        state.isBinaryMetadataOnly -> {
+                            BinaryMetadataFallbackCard(
+                                state = state,
+                                onOpenExternal = onOpenExternal,
+                                onShare = onShare,
+                            )
+                        }
+                        state.codeLanguage != null -> {
+                            CodeAndStructuredViewer(state = state)
+                        }
+                        else -> {
+                            var showRawCode by remember(state.document.id) { mutableStateOf(false) }
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                if (state.isRawTextOrCode && state.textContent.isNotBlank()) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.padding(bottom = 8.dp),
+                                    ) {
+                                        PreviewModeChip(
+                                            icon = Icons.Rounded.Description,
+                                            label = strings.previewMarkdownView,
+                                            selected = !showRawCode,
+                                            onClick = { showRawCode = false },
                                         )
-                                        Image(
-                                            bitmap = bmp.asImageBitmap(),
-                                            contentDescription = "Trang ${index + 1}",
-                                            contentScale = ContentScale.FillWidth,
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .aspectRatio(bmp.width.toFloat() / bmp.height.coerceAtLeast(1))
-                                                .clip(RoundedCornerShape(10.dp)),
+                                        PreviewModeChip(
+                                            icon = Icons.Rounded.Code,
+                                            label = strings.previewCodeView,
+                                            selected = showRawCode,
+                                            onClick = { showRawCode = true },
                                         )
                                     }
                                 }
-                            }
-                        }
-                        else -> {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(rememberScrollState()),
-                            ) {
-                                MarkdownText(
-                                    markdown = state.textContent.ifBlank { "(Không có nội dung văn bản)" },
-                                )
-                                Spacer(Modifier.height(24.dp))
+                                if (showRawCode) {
+                                    LineNumberedMonospaceBox(text = state.textContent, modifier = Modifier.weight(1f))
+                                } else {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth()
+                                            .verticalScroll(rememberScrollState()),
+                                    ) {
+                                        MarkdownText(
+                                            markdown = state.textContent.ifBlank { "(Không có nội dung văn bản)" },
+                                        )
+                                        Spacer(Modifier.height(24.dp))
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ZoomableImageViewer(state: DocumentPreviewState) {
+    val bmp = state.imageBitmap ?: return
+    val colors = LocalNexoColors.current
+    val strings = LocalAppStrings.current
+    var zoom by remember(state.document.id) { mutableFloatStateOf(1f) }
+    var panX by remember(state.document.id) { mutableFloatStateOf(0f) }
+    var panY by remember(state.document.id) { mutableFloatStateOf(0f) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
+        ) {
+            IconButton(
+                onClick = {
+                    zoom = (zoom - 0.5f).coerceIn(1f, 4f)
+                    if (zoom <= 1.02f) { panX = 0f; panY = 0f }
+                },
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(colors.surfaceElevated),
+            ) {
+                Icon(Icons.Rounded.ZoomOut, contentDescription = "Zoom out", tint = colors.textPrimary)
+            }
+            Box(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(colors.surfaceElevated)
+                    .border(1.dp, colors.border, CircleShape)
+                    .clickable {
+                        zoom = 1f; panX = 0f; panY = 0f
+                    }
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = if (zoom <= 1.02f) strings.previewZoomReset else "${(zoom * 100).roundToInt()}%",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.accentSecondary,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            IconButton(
+                onClick = { zoom = (zoom + 0.5f).coerceIn(1f, 4f) },
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(colors.surfaceElevated),
+            ) {
+                Icon(Icons.Rounded.ZoomIn, contentDescription = "Zoom in", tint = colors.textPrimary)
+            }
+        }
+
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(colors.surface)
+                .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+                .clipToBounds()
+                .pointerInput(state.document.id) {
+                    detectTransformGestures { _, pan, gestureZoom, _ ->
+                        val newZoom = (zoom * gestureZoom).coerceIn(1f, 4f)
+                        zoom = newZoom
+                        if (newZoom > 1.02f) {
+                            panX += pan.x
+                            panY += pan.y
+                        } else {
+                            panX = 0f
+                            panY = 0f
+                        }
+                    }
+                },
+        ) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = state.document.fileName,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = zoom
+                        scaleY = zoom
+                        translationX = panX
+                        translationY = panY
+                    },
+            )
+        }
+    }
+}
+
+@Composable
+private fun PdfPreviewViewer(state: DocumentPreviewState) {
+    val colors = LocalNexoColors.current
+    val strings = LocalAppStrings.current
+    val scope = rememberCoroutineScope()
+    val targetIdx = (state.initialPage - 1).coerceIn(0, (state.pdfPages.size - 1).coerceAtLeast(0))
+    val pdfListState = rememberLazyListState(initialFirstVisibleItemIndex = targetIdx)
+    var pdfZoom by remember(state.document.id) { mutableFloatStateOf(1f) }
+    var activeJumpPage by remember(state.document.id, state.initialPage) { mutableIntStateOf(targetIdx + 1) }
+
+    LaunchedEffect(state.document.id, state.initialPage, state.pdfPages.size) {
+        if (targetIdx in state.pdfPages.indices) {
+            pdfListState.scrollToItem(targetIdx)
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Page jump strip + Zoom bar
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
+        ) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                items(state.pdfPages.size) { idx ->
+                    val pageNum = idx + 1
+                    val selected = activeJumpPage == pageNum
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (selected) colors.accentPrimary.copy(alpha = 0.22f) else colors.surfaceElevated)
+                            .border(1.dp, if (selected) colors.accentSecondary else colors.border, CircleShape)
+                            .clickable {
+                                activeJumpPage = pageNum
+                                scope.launch { pdfListState.animateScrollToItem(idx) }
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            text = strings.previewPageJumpFormat(pageNum),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (selected) colors.accentSecondary else colors.textPrimary,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                        )
+                    }
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(colors.surfaceElevated)
+                    .border(1.dp, colors.border, CircleShape)
+                    .clickable {
+                        pdfZoom = when {
+                            pdfZoom < 1.3f -> 1.5f
+                            pdfZoom < 1.9f -> 2.0f
+                            else -> 1f
+                        }
+                    }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Icon(Icons.Rounded.ZoomIn, contentDescription = "Zoom PDF", tint = colors.accentSecondary, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(3.dp))
+                Text(
+                    text = "${(pdfZoom * 100).roundToInt()}%",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            val zoomedWidth = maxWidth * pdfZoom
+            val horizScroll = rememberScrollState()
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(if (pdfZoom > 1.02f) Modifier.horizontalScroll(horizScroll) else Modifier),
+            ) {
+                LazyColumn(
+                    state = pdfListState,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .width(zoomedWidth)
+                        .fillMaxHeight(),
+                ) {
+                    itemsIndexed(state.pdfPages) { index, bmp ->
+                        val isCited = index + 1 == state.initialPage && state.initialPage > 1
+                        Column {
+                            Text(
+                                text = strings.previewPageJumpFormat(index + 1) + if (isCited) " •" else "",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (isCited) FontWeight.Bold else FontWeight.Normal,
+                                color = if (isCited) colors.accentSecondary else colors.textSecondary,
+                                modifier = Modifier.padding(bottom = 4.dp),
+                            )
+                            Image(
+                                bitmap = bmp.asImageBitmap(),
+                                contentDescription = strings.previewPageJumpFormat(index + 1),
+                                contentScale = ContentScale.FillWidth,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(bmp.width.toFloat() / bmp.height.coerceAtLeast(1))
+                                    .clip(RoundedCornerShape(10.dp)),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpreadsheetPreviewViewer(state: DocumentPreviewState) {
+    val colors = LocalNexoColors.current
+    val strings = LocalAppStrings.current
+    var showMarkdown by remember(state.document.id) { mutableStateOf(false) }
+    var activeSheetIndex by remember(state.document.id) { mutableIntStateOf(0) }
+    var selectedCell by remember(state.document.id) { mutableStateOf<Pair<String, String>?>(null) }
+
+    val activeSheet = state.spreadsheetSheets.getOrElse(activeSheetIndex) { state.spreadsheetSheets.first() }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Top toggle + Sheet tabs
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
+        ) {
+            PreviewModeChip(
+                icon = Icons.Rounded.TableChart,
+                label = strings.previewTableView,
+                selected = !showMarkdown,
+                onClick = { showMarkdown = false },
+            )
+            PreviewModeChip(
+                icon = Icons.Rounded.Description,
+                label = strings.previewMarkdownView,
+                selected = showMarkdown,
+                onClick = { showMarkdown = true },
+            )
+            if (state.spreadsheetSheets.size > 1 && !showMarkdown) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    itemsIndexed(state.spreadsheetSheets) { idx, sheet ->
+                        val selected = idx == activeSheetIndex
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (selected) colors.accentPrimary.copy(alpha = 0.22f) else colors.surfaceElevated)
+                                .border(1.dp, if (selected) colors.accentSecondary else colors.border, CircleShape)
+                                .clickable {
+                                    activeSheetIndex = idx
+                                    selectedCell = null
+                                }
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = sheet.name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (selected) colors.accentSecondary else colors.textPrimary,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        selectedCell?.let { (ref, valText) ->
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.surfaceElevated)
+                    .border(1.dp, colors.accentSecondary.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = ref,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.accentSecondary,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = valText.ifEmpty { "(trống)" },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textPrimary,
+                )
+            }
+        }
+
+        if (showMarkdown) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                MarkdownText(markdown = state.textContent.ifBlank { "(Không có dữ liệu)" })
+                Spacer(Modifier.height(24.dp))
+            }
+        } else {
+            val colCount = activeSheet.rows.maxOfOrNull { it.size } ?: 0
+            val horizScroll = rememberScrollState()
+            if (colCount == 0) {
+                Box(contentAlignment = Alignment.Center, modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    Text("(Sheet trống)", style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.surface)
+                        .border(1.dp, colors.border, RoundedCornerShape(12.dp)),
+                ) {
+                    item(key = "header_${activeSheet.name}") {
+                        Row(
+                            modifier = Modifier
+                                .horizontalScroll(horizScroll)
+                                .background(colors.surfaceElevated),
+                        ) {
+                            TableCellBox(
+                                text = "#",
+                                widthDp = 44,
+                                isHeader = true,
+                                borderColor = colors.border,
+                                textColor = colors.textSecondary,
+                            )
+                            for (c in 0 until colCount) {
+                                TableCellBox(
+                                    text = KotlinOoxmlEngine.colIndexToLetters(c),
+                                    widthDp = 128,
+                                    isHeader = true,
+                                    borderColor = colors.border,
+                                    textColor = colors.accentSecondary,
+                                )
+                            }
+                        }
+                    }
+
+                    itemsIndexed(activeSheet.rows) { rIdx, row ->
+                        val isFirstDataRow = rIdx == 0
+                        Row(
+                            modifier = Modifier
+                                .horizontalScroll(horizScroll)
+                                .background(
+                                    when {
+                                        isFirstDataRow -> colors.accentPrimary.copy(alpha = 0.12f)
+                                        rIdx % 2 == 0 -> colors.surfaceElevated.copy(alpha = 0.45f)
+                                        else -> Color.Transparent
+                                    },
+                                ),
+                        ) {
+                            TableCellBox(
+                                text = "${rIdx + 1}",
+                                widthDp = 44,
+                                isHeader = false,
+                                borderColor = colors.border.copy(alpha = 0.55f),
+                                textColor = colors.textSecondary,
+                            )
+                            for (c in 0 until colCount) {
+                                val cellVal = row.getOrElse(c) { "" }
+                                val cellRef = "${KotlinOoxmlEngine.colIndexToLetters(c)}${rIdx + 1}"
+                                TableCellBox(
+                                    text = cellVal,
+                                    widthDp = 128,
+                                    isHeader = isFirstDataRow,
+                                    borderColor = colors.border.copy(alpha = 0.55f),
+                                    textColor = colors.textPrimary,
+                                    onClick = { selectedCell = cellRef to cellVal },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TableCellBox(
+    text: String,
+    widthDp: Int,
+    isHeader: Boolean,
+    borderColor: Color,
+    textColor: Color,
+    onClick: (() -> Unit)? = null,
+) {
+    Box(
+        contentAlignment = Alignment.CenterStart,
+        modifier = Modifier
+            .width(widthDp.dp)
+            .defaultMinSize(minHeight = 36.dp)
+            .border(0.5.dp, borderColor)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = if (isHeader) FontWeight.Bold else FontWeight.Normal,
+            color = textColor,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun CodeAndStructuredViewer(state: DocumentPreviewState) {
+    LineNumberedMonospaceBox(
+        text = state.textContent,
+        modifier = Modifier.fillMaxSize(),
+    )
+}
+
+@Composable
+private fun LineNumberedMonospaceBox(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalNexoColors.current
+    val lines = remember(text) { text.lines() }
+    val horizScroll = rememberScrollState()
+
+    LazyColumn(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.surface)
+            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
+            .padding(vertical = 8.dp),
+    ) {
+        itemsIndexed(lines) { idx, line ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 1.5.dp),
+            ) {
+                Text(
+                    text = "${idx + 1}".padStart(4, ' '),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    color = colors.textSecondary.copy(alpha = 0.65f),
+                    modifier = Modifier.padding(end = 10.dp),
+                )
+                Text(
+                    text = line,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    color = colors.textPrimary,
+                    modifier = Modifier.horizontalScroll(horizScroll),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BinaryMetadataFallbackCard(
+    state: DocumentPreviewState,
+    onOpenExternal: () -> Unit,
+    onShare: () -> Unit,
+) {
+    val colors = LocalNexoColors.current
+    val strings = LocalAppStrings.current
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(colors.surface)
+            .border(1.dp, colors.border, RoundedCornerShape(18.dp))
+            .padding(24.dp),
+    ) {
+        DocumentTypeBadge(extension = state.document.extension, size = 64.dp)
+        Spacer(Modifier.height(14.dp))
+        Text(
+            text = state.document.fileName,
+            style = MaterialTheme.typography.titleMedium,
+            color = colors.textPrimary,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "${state.document.extension.uppercase()} • ${OfficeCliExecutor.formatBytes(state.document.sizeBytes)}",
+            style = MaterialTheme.typography.labelMedium,
+            color = colors.accentSecondary,
+        )
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = strings.previewUnsupportedBinaryHint,
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.textSecondary,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(18.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(onClick = onOpenExternal, shape = RoundedCornerShape(12.dp)) {
+                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(strings.menuOpenExternal)
+            }
+            OutlinedButton(onClick = onShare, shape = RoundedCornerShape(12.dp)) {
+                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(strings.menuShare)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreviewModeChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = LocalNexoColors.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(if (selected) colors.accentPrimary.copy(alpha = 0.22f) else colors.surfaceElevated)
+            .border(1.dp, if (selected) colors.accentSecondary else colors.border, CircleShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        Icon(icon, contentDescription = null, tint = if (selected) colors.accentSecondary else colors.textSecondary, modifier = Modifier.size(15.dp))
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) colors.accentSecondary else colors.textPrimary,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+        )
     }
 }
 

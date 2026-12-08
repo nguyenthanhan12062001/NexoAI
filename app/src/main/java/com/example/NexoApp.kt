@@ -6,6 +6,7 @@ import com.example.data.ChatRepository
 import com.example.data.DocumentRagRepository
 import com.example.data.MemoryRepository
 import com.example.data.SettingsRepository
+import com.example.data.SkillPluginRepository
 import com.example.data.WorkspaceRepository
 import com.example.data.db.AppDatabase
 import com.example.llm.FallbackManager
@@ -15,11 +16,17 @@ import com.example.office.OfficeCliExecutor
 import com.example.office.PdfEngine
 import com.example.update.AppUpdater
 import com.example.web.WebFetcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
 class NexoApp : Application() {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     lateinit var database: AppDatabase
         private set
@@ -30,6 +37,8 @@ class NexoApp : Application() {
     lateinit var chatRepository: ChatRepository
         private set
     lateinit var memoryRepository: MemoryRepository
+        private set
+    lateinit var skillPluginRepository: SkillPluginRepository
         private set
     lateinit var documentRagRepository: DocumentRagRepository
         private set
@@ -62,6 +71,13 @@ class NexoApp : Application() {
             workspaceDao = database.workspaceDao(),
         )
         memoryRepository = MemoryRepository(database.memoryDao())
+        skillPluginRepository = SkillPluginRepository(
+            skillDao = database.skillDao(),
+            pluginDao = database.pluginDao(),
+        )
+        appScope.launch {
+            runCatching { skillPluginRepository.ensureBuiltInSeeds() }
+        }
 
         okHttpClient = OkHttpClient.Builder()
             .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
@@ -83,6 +99,7 @@ class NexoApp : Application() {
         appUpdater = AppUpdater(this, okHttpClient)
 
         agentEngine = AgentEngine(
+            context = this,
             chatRepository = chatRepository,
             workspaceRepository = workspaceRepository,
             settingsRepository = settingsRepository,
@@ -91,6 +108,8 @@ class NexoApp : Application() {
             memoryRepository = memoryRepository,
             documentRagRepository = documentRagRepository,
             webFetcher = webFetcher,
+            skillPluginRepository = skillPluginRepository,
+            httpClient = okHttpClient,
         )
     }
 }

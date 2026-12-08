@@ -1,5 +1,6 @@
 package com.example.agent
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
@@ -9,6 +10,7 @@ import com.example.data.ChatRepository
 import com.example.data.DocumentRagRepository
 import com.example.data.MemoryRepository
 import com.example.data.SettingsRepository
+import com.example.data.SkillPluginRepository
 import com.example.data.WorkspaceRepository
 import com.example.data.db.ChatMessageEntity
 import com.example.data.db.DocumentEntity
@@ -43,10 +45,18 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
+import java.net.URLEncoder
 import java.util.UUID
 
 enum class ToolStepStatus {
@@ -81,6 +91,7 @@ data class StreamingTurnState(
 )
 
 class AgentEngine(
+    private val context: Context,
     private val chatRepository: ChatRepository,
     private val workspaceRepository: WorkspaceRepository,
     private val settingsRepository: SettingsRepository,
@@ -89,6 +100,8 @@ class AgentEngine(
     private val memoryRepository: MemoryRepository,
     private val documentRagRepository: DocumentRagRepository,
     private val webFetcher: WebFetcher,
+    private val skillPluginRepository: SkillPluginRepository,
+    private val httpClient: OkHttpClient,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -499,6 +512,7 @@ class AgentEngine(
         return when (tc.name) {
             "memory_tool" -> executeMemoryTool(tc, workspaceId)
             "web_fetch" -> executeWebFetchTool(tc)
+            "plugin_call" -> executePluginTool(tc)
             "office_cli" -> {
                 val cliRes = if (rawArgSummary.isNotBlank()) {
                     officeCli.execute(rawArgSummary, workspaceDir)
@@ -546,6 +560,95 @@ class AgentEngine(
         )
     }
 
+    private suspend fun executePluginTool(tc: ToolCallData): Triple<String, Boolean, List<String>> {
+        val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
+            ?: return Triple("Invalid JSON arguments for plugin_call.", false, emptyList())
+        val pluginId = obj["plugin_id"]?.jsonPrimitive?.content?.trim().orEmpty()
+        if (pluginId.isBlank()) {
+            return Triple("Missing required 'plugin_id' argument.", false, emptyList())
+        }
+        val plugin = skillPluginRepository.getPluginById(pluginId)
+            ?: return Triple("Plugin '$pluginId' not found.", false, emptyList())
+        if (!plugin.isEnabled) {
+            return Triple("Plugin '${plugin.name}' ($pluginId) is currently disabled by user.", false, emptyList())
+        }
+        if (plugin.baseUrl.isBlank()) {
+            return Triple("Plugin '${plugin.name}' has an empty baseUrl.", false, emptyList())
+        }
+
+        val mergedParams = LinkedHashMap<String, String>()
+        runCatching { json.parseToJsonElement(plugin.defaultParamsJson).jsonObject }.getOrNull()?.forEach { (k, v) ->
+            mergedParams[k] = (v as? JsonPrimitive)?.content ?: v.toString()
+        }
+        runCatching { obj["params"]?.jsonObject }.getOrNull()?.forEach { (k, v) ->
+            mergedParams[k] = (v as? JsonPrimitive)?.content ?: v.toString()
+        }
+
+        val usedInTemplate = HashSet<String>()
+        var targetUrl = plugin.baseUrl.trim()
+        val placeholderRegex = Regex("""\{\{([A-Za-z0-9_\-]+)\}\}""")
+        targetUrl = placeholderRegex.replace(targetUrl) { match ->
+            val key = match.groupValues[1]
+            val value = mergedParams[key].orEmpty()
+            usedInTemplate.add(key)
+            URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+        }
+
+        val suffix = obj["path_suffix"]?.jsonPrimitive?.content?.trim().orEmpty()
+        if (suffix.isNotBlank()) {
+            targetUrl = targetUrl.trimEnd('/') + "/" + suffix.trimStart('/')
+        }
+
+        val parsedHttpUrl = targetUrl.toHttpUrlOrNull()
+            ?: return Triple("Invalid plugin URL resolved: $targetUrl", false, emptyList())
+
+        val method = plugin.method.trim().uppercase()
+        val urlBuilder = parsedHttpUrl.newBuilder()
+        if (method != "POST") {
+            for ((k, v) in mergedParams) {
+                if (k !in usedInTemplate && v.isNotBlank()) {
+                    urlBuilder.addQueryParameter(k, v)
+                }
+            }
+        }
+        val finalUrl = urlBuilder.build()
+
+        val reqBuilder = Request.Builder()
+            .url(finalUrl)
+            .header("User-Agent", "NexoAI-Android-Plugin/1.2")
+
+        runCatching { json.parseToJsonElement(plugin.headersJson).jsonObject }.getOrNull()?.forEach { (hk, hv) ->
+            val hVal = (hv as? JsonPrimitive)?.content ?: hv.toString()
+            if (hk.isNotBlank() && hVal.isNotBlank()) {
+                reqBuilder.header(hk, hVal)
+            }
+        }
+
+        if (method == "POST") {
+            val jsonBody = buildJsonObject {
+                for ((k, v) in mergedParams) {
+                    if (k !in usedInTemplate) {
+                        put(k, JsonPrimitive(v))
+                    }
+                }
+            }.toString()
+            reqBuilder.post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        } else {
+            reqBuilder.get()
+        }
+
+        return try {
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val rawBody = resp.body?.string().orEmpty()
+                val clipped = if (rawBody.length > 12_000) rawBody.take(12_000) + "\n...[truncated]" else rawBody
+                val out = "Plugin '${plugin.name}' -> HTTP ${resp.code}\nURL: $finalUrl\n\n$clipped"
+                Triple(out.trim(), resp.isSuccessful, emptyList())
+            }
+        } catch (err: Throwable) {
+            Triple("Plugin '${plugin.name}' error: ${err.message ?: err::class.simpleName}", false, emptyList())
+        }
+    }
+
     private fun isReadOnlyToolCall(tc: ToolCallData): Boolean = when (tc.name) {
         "web_fetch" -> true
         "memory_tool" -> {
@@ -563,7 +666,7 @@ class AgentEngine(
                 "ls", "list", "info", "text", "read", "markdown", "md", "html", "ir", "search", "grep", "help", "compare", "diff" -> true
                 "xlsx" -> sub2 == "sheets" || sub2 == "read"
                 "pptx" -> sub2 == "slides" || sub2 == "read"
-                "pdf" -> sub2 == "info" || sub2 == "read" || sub2 == "search"
+                "pdf" -> sub2 == "info" || sub2 == "read" || sub2 == "search" || sub2 == "extract-blocks"
                 else -> false
             }
         }
@@ -577,6 +680,12 @@ class AgentEngine(
                 json.parseToJsonElement(tc.argumentsJson).jsonObject["url"]?.jsonPrimitive?.content
             }.getOrNull()
             url?.trim().orEmpty().ifBlank { tc.argumentsJson.take(120) }
+        }
+        "plugin_call" -> {
+            val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
+            val pid = obj?.get("plugin_id")?.jsonPrimitive?.content ?: "plugin"
+            val suffix = obj?.get("path_suffix")?.jsonPrimitive?.content.orEmpty()
+            "$pid $suffix".trim()
         }
         else -> extractCommandArg(tc)
     }
@@ -636,6 +745,34 @@ class AgentEngine(
             memories.forEach { m ->
                 appendLine("- [${m.scope}:${m.topic}] ${m.content}")
             }
+        }
+
+        val activeSkills = skillPluginRepository.getEnabledSkills()
+        if (activeSkills.isNotEmpty()) {
+            appendLine()
+            appendLine("[ACTIVE_SKILLS]")
+            activeSkills.forEach { s ->
+                appendLine("### Skill: ${s.name}")
+                if (s.description.isNotBlank()) appendLine("Description: ${s.description}")
+                if (s.triggerHint.isNotBlank()) appendLine("When to apply: ${s.triggerHint}")
+                appendLine(s.promptInstructions.take(1_600))
+                appendLine()
+            }
+            appendLine("[/ACTIVE_SKILLS]")
+        }
+
+        val activePlugins = skillPluginRepository.getEnabledPlugins()
+        if (activePlugins.isNotEmpty()) {
+            appendLine()
+            appendLine("[ACTIVE_PLUGINS]")
+            activePlugins.forEach { p ->
+                appendLine("- id=`${p.id}` | name=`${p.name}` | ${p.method} ${p.baseUrl}")
+                if (p.description.isNotBlank()) appendLine("  Desc: ${p.description}")
+                if (p.defaultParamsJson != "{}" && p.defaultParamsJson.isNotBlank()) {
+                    appendLine("  Default params: ${p.defaultParamsJson}")
+                }
+            }
+            appendLine("[/ACTIVE_PLUGINS]")
         }
 
         if (attachedDocs.isNotEmpty()) {
@@ -790,7 +927,7 @@ class AgentEngine(
                     out.add(LlmImageAttachment(mimeType = "image/jpeg", base64Data = b64, label = doc.fileName))
                 }
             } else if (ext == "pdf") {
-                val cachedText = runCatching { PdfEngine.readPages(appContextOrNull(file), file, 1, 2) }.getOrDefault("")
+                val cachedText = runCatching { PdfEngine.readPages(context, file, 1, 2) }.getOrDefault("")
                 if (cachedText.replace(Regex("""--- Page \d+ ---"""), "").trim().length < 40) {
                     val remaining = (2 - out.size).coerceAtLeast(1)
                     val pages = PdfEngine.renderPreviewPages(file, maxPages = remaining, targetWidthPx = 960)
@@ -806,8 +943,6 @@ class AgentEngine(
         }
         return out
     }
-
-    private fun appContextOrNull(file: File): android.content.Context? = null
 
     private fun encodeImageFileToJpegBase64(file: File, maxDim: Int = 1024): String? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -887,16 +1022,34 @@ class AgentEngine(
 - PowerPoint Pro (16:9 Themes & Multi-Layout):
   * `office pptx create "deck.pptx" --theme navy|minimal|dark|emerald|warm [--footer "Brand"] --md "..."`
     (Use `---` to split slides, `[cover]` on title/closing, `::left` & `::right` for 2-col cards, `[KPI: 98% | Satisfaction]` for KPI cards, Markdown `|...|` for native tables.)
-- PDF Pro (with Markdown tables & page numbers):
+- PDF Pro (with Markdown tables, page numbers, Layout-Preserving Overlay & Image Scan):
+  * `office pdf read|search|info "doc.pdf"` | `office pdf merge "a.pdf" "b.pdf" --out "merged.pdf"` | `office pdf split "doc.pdf" --from 1 --to 3 --out "part.pdf"`
   * `office pdf create "summary.pdf" --md "# Title\n| Col | Val |\n|---|---|\n| A | 10 |" --title "Summary"`
+  * FORMAT-PRESERVING PDF TRANSLATION / EDITING (ALWAYS use this instead of `office pdf create` when translating or editing an existing PDF so cover art, circular photos, backgrounds, and page layout stay 100% intact!):
+    1) `office pdf extract-blocks "source.pdf" --from 1 --to 10` -> returns JSON array of text blocks `{"id":"p2_b0","page":2,"x":...,"topY":...,"width":...,"height":...,"fontSize":...,"bold":false,"text":"..."}`.
+    2) Translate/edit each block keeping similar character length to fit its box, then overlay cleanly onto the original PDF:
+       `office pdf translate-overlay "source.pdf" "translated.pdf" --blocks '[{"id":"p2_b0","text":"..."}]'` (or `--blocks-file edits.json` inside workspace).
+    3) For PDFs > 10 pages, process batches (1..10, then 11..20 using `"translated.pdf"` as source so all edits accumulate).
+  * `office pdf from-images "scan.pdf" --images "img1.jpg,img2.png" [--filter original|enhance|bw]`
 
 === TOOL 2: `web_fetch` (parameters: `url`, optional `max_chars`) ===
 - Read web links (`http://`/`https://`) to summarize or save into Word/PDF/Excel via `office_cli`. Report cleanly if blocked/login-required.
 
 === TOOL 3: `memory_tool` (parameters: `action`, `scope`, `topic`, `content`, `query`) ===
-- `scope="style"` saves user tone/pronoun/formatting style habits; `scope="global"` saves cross-project rules; `scope="workspace"` saves project KPIs/facts. Actions: `save`, `search`, `list`, `delete`."""
+- `scope="style"` saves user tone/pronoun/formatting style habits; `scope="global"` saves cross-project rules; `scope="workspace"` saves project KPIs/facts. Actions: `save`, `search`, `list`, `delete`.
+
+=== TOOL 4: `plugin_call` (parameters: `plugin_id`, optional `params` JSON object, optional `path_suffix`) ===
+- Call any enabled custom API Plugin listed in `[ACTIVE_PLUGINS]` using its exact `plugin_id`."""
 
         fun describeToolAction(toolName: String, rawCmd: String, langCode: String): String {
+            if (toolName == "plugin_call") {
+                val target = rawCmd.trim().take(48)
+                return when (langCode) {
+                    "en" -> "Running plugin $target"
+                    "id" -> "Menjalankan plugin $target"
+                    else -> "Đang gọi plugin $target"
+                }
+            }
             if (toolName == "web_fetch") {
                 val host = runCatching {
                     java.net.URI(rawCmd.trim()).host ?: rawCmd.take(40)
@@ -973,14 +1126,28 @@ class AgentEngine(
                     "id" -> "Mencari kata kunci di $quotedFile"
                     else -> "Đang tìm từ khóa trong $quotedFile"
                 }
-                "pdf" -> if (sub2 == "create") {
-                    when (langCode) {
+                "pdf" -> when (sub2) {
+                    "create" -> when (langCode) {
                         "en" -> "Creating PDF document $quotedFile"
                         "id" -> "Membuat file PDF $quotedFile"
                         else -> "Đang tạo file PDF $quotedFile"
                     }
-                } else {
-                    when (langCode) {
+                    "extract-blocks" -> when (langCode) {
+                        "en" -> "Extracting PDF layout blocks from $quotedFile"
+                        "id" -> "Mengekstrak blok tata letak PDF dari $quotedFile"
+                        else -> "Đang trích xuất khối bố cục PDF $quotedFile"
+                    }
+                    "translate-overlay" -> when (langCode) {
+                        "en" -> "Overlaying text onto original PDF layout"
+                        "id" -> "Menempelkan teks ke tata letak PDF asli"
+                        else -> "Đang chèn chữ giữ nguyên bố cục PDF gốc"
+                    }
+                    "from-images" -> when (langCode) {
+                        "en" -> "Building scanned PDF $quotedFile"
+                        "id" -> "Membuat PDF pindaian $quotedFile"
+                        else -> "Đang tạo PDF từ ảnh scan $quotedFile"
+                    }
+                    else -> when (langCode) {
                         "en" -> "Reading PDF pages from $quotedFile"
                         "id" -> "Membaca halaman PDF $quotedFile"
                         else -> "Đang đọc từng trang PDF $quotedFile"
