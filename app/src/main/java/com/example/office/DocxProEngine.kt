@@ -4,7 +4,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import org.w3c.dom.Document
 import org.w3c.dom.Element
-import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -22,6 +21,8 @@ data class DocxPresetConfig(
     val fontName: String,
     val bodyHalfPts: Int,
     val headingColorHex: String,
+    val accentHex: String,
+    val accentSoftHex: String,
     val tableHeaderFillHex: String,
     val tableHeaderTextHex: String,
     val marginsTwips: List<Int>, // top, right, bottom, left
@@ -36,6 +37,8 @@ object DocxProEngine {
             fontName = "Times New Roman",
             bodyHalfPts = 26, // 13pt (Nghị định 30/2020)
             headingColorHex = "0F172A",
+            accentHex = "1E3A8A",
+            accentSoftHex = "EFF6FF",
             tableHeaderFillHex = "E2E8F0",
             tableHeaderTextHex = "0F172A",
             marginsTwips = listOf(1134, 850, 1134, 1701), // Top 2cm, Right 1.5cm, Bottom 2cm, Left 3cm
@@ -46,6 +49,8 @@ object DocxProEngine {
             fontName = "Times New Roman",
             bodyHalfPts = 24, // 12pt
             headingColorHex = "111827",
+            accentHex = "334155",
+            accentSoftHex = "F8FAFC",
             tableHeaderFillHex = "E2E8F0",
             tableHeaderTextHex = "111827",
             marginsTwips = listOf(1134, 1134, 1134, 1418), // Top/Bottom/Right 2cm, Left 2.5cm
@@ -56,6 +61,8 @@ object DocxProEngine {
             fontName = "Calibri",
             bodyHalfPts = 22, // 11pt
             headingColorHex = "1E3A8A",
+            accentHex = "2563EB",
+            accentSoftHex = "EFF6FF",
             tableHeaderFillHex = "1E3A8A",
             tableHeaderTextHex = "FFFFFF",
             marginsTwips = listOf(1134, 1134, 1134, 1418),
@@ -66,9 +73,47 @@ object DocxProEngine {
             fontName = "Arial",
             bodyHalfPts = 22,
             headingColorHex = "0F172A",
+            accentHex = "2563EB",
+            accentSoftHex = "F1F5F9",
             tableHeaderFillHex = "0F172A",
             tableHeaderTextHex = "FFFFFF",
             marginsTwips = listOf(1134, 1134, 1134, 1134),
+            defaultJustify = false,
+        ),
+        "executive" to DocxPresetConfig(
+            id = "executive",
+            fontName = "Calibri",
+            bodyHalfPts = 22,
+            headingColorHex = "0F172A",
+            accentHex = "4338CA",
+            accentSoftHex = "EEF2FF",
+            tableHeaderFillHex = "1E1B4B",
+            tableHeaderTextHex = "FFFFFF",
+            marginsTwips = listOf(1134, 1134, 1134, 1296),
+            defaultJustify = true,
+        ),
+        "emerald" to DocxPresetConfig(
+            id = "emerald",
+            fontName = "Calibri",
+            bodyHalfPts = 22,
+            headingColorHex = "064E3B",
+            accentHex = "059669",
+            accentSoftHex = "ECFDF5",
+            tableHeaderFillHex = "047857",
+            tableHeaderTextHex = "FFFFFF",
+            marginsTwips = listOf(1134, 1134, 1134, 1296),
+            defaultJustify = true,
+        ),
+        "minimal" to DocxPresetConfig(
+            id = "minimal",
+            fontName = "Calibri",
+            bodyHalfPts = 22,
+            headingColorHex = "18181B",
+            accentHex = "52525B",
+            accentSoftHex = "F4F4F5",
+            tableHeaderFillHex = "27272A",
+            tableHeaderTextHex = "FFFFFF",
+            marginsTwips = listOf(1296, 1296, 1296, 1296),
             defaultJustify = false,
         ),
     )
@@ -183,6 +228,7 @@ object DocxProEngine {
         footerText: String? = null,
         showPageNumbers: Boolean = true,
         workspaceDir: File? = null,
+        landscape: Boolean = false,
     ) {
         val preset = PRESETS[presetId.lowercase()] ?: PRESETS.getValue("modern")
         val margins = when (marginsOverride?.lowercase()) {
@@ -192,12 +238,14 @@ object DocxProEngine {
             "standard" -> listOf(1134, 1134, 1134, 1418)
             else -> preset.marginsTwips
         }
-        val pageW = 11906
-        val pageH = 16838
+        val pageW = if (landscape) 16838 else 11906
+        val pageH = if (landscape) 11906 else 16838
+        val orientAttr = if (landscape) """ w:orient="landscape"""" else ""
         val printableTwips = (pageW - margins[1] - margins[3]).coerceAtLeast(4000)
-        val maxImgWidthEmu = minOf(printableTwips * 635L, 5_400_000L) // ~15cm cap
+        val maxImgWidthEmu = minOf(printableTwips * 635L, if (landscape) 7_200_000L else 5_400_000L)
         val mediaCollector = DocxMediaCollector(workspaceDir ?: outFile.parentFile, maxImgWidthEmu)
 
+        val hasCoverBlock = markdown.trimStart().startsWith("[[COVER:", ignoreCase = true)
         val bodyXml = buildBodyXml(markdown, preset, printableTwips, mediaCollector)
 
         val hasHeader = !headerText.isNullOrBlank()
@@ -206,6 +254,11 @@ object DocxProEngine {
         val sectRefs = buildString {
             if (hasHeader) append("""<w:headerReference w:type="default" r:id="rIdHeader1"/>""")
             if (hasFooter) append("""<w:footerReference w:type="default" r:id="rIdFooter1"/>""")
+            if (hasCoverBlock && (hasHeader || hasFooter)) {
+                if (hasHeader) append("""<w:headerReference w:type="first" r:id="rIdHeaderFirst"/>""")
+                if (hasFooter) append("""<w:footerReference w:type="first" r:id="rIdFooterFirst"/>""")
+                append("<w:titlePg/>")
+            }
         }
 
         val documentXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -214,7 +267,7 @@ object DocxProEngine {
     $bodyXml
     <w:sectPr>
       $sectRefs
-      <w:pgSz w:w="$pageW" w:h="$pageH"/>
+      <w:pgSz w:w="$pageW" w:h="$pageH"$orientAttr/>
       <w:pgMar w:top="${margins[0]}" w:right="${margins[1]}" w:bottom="${margins[2]}" w:left="${margins[3]}" w:header="720" w:footer="720"/>
     </w:sectPr>
   </w:body>
@@ -231,11 +284,16 @@ object DocxProEngine {
         if (hasHeader) {
             val headerXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="${preset.fontName}" w:hAnsi="${preset.fontName}" w:cs="${preset.fontName}"/><w:i/><w:sz w:val="18"/><w:color w:val="64748B"/></w:rPr><w:t xml:space="preserve">${xmlEscape(headerText!!)}</w:t></w:r></w:p>
+  <w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="4" w:space="4" w:color="CBD5E1"/></w:pBdr><w:jc w:val="right"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="${preset.fontName}" w:hAnsi="${preset.fontName}" w:cs="${preset.fontName}"/><w:i/><w:sz w:val="18"/><w:color w:val="64748B"/></w:rPr><w:t xml:space="preserve">${xmlEscape(headerText.orEmpty())}</w:t></w:r></w:p>
 </w:hdr>"""
             entries["word/header1.xml"] = headerXml.toByteArray(Charsets.UTF_8)
             contentOverrides.append("""<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>""")
             docRels.append("""<Relationship Id="rIdHeader1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>""")
+            if (hasCoverBlock) {
+                entries["word/header_first.xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:hdr>""".toByteArray(Charsets.UTF_8)
+                contentOverrides.append("""<Override PartName="/word/header_first.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>""")
+                docRels.append("""<Relationship Id="rIdHeaderFirst" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header_first.xml"/>""")
+            }
         }
 
         if (hasFooter) {
@@ -253,11 +311,16 @@ object DocxProEngine {
             }
             val footerXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:p><w:pPr><w:jc w:val="center"/></w:pPr>$footerInner</w:p>
+  <w:p><w:pPr><w:pBdr><w:top w:val="single" w:sz="4" w:space="4" w:color="CBD5E1"/></w:pBdr><w:jc w:val="center"/></w:pPr>$footerInner</w:p>
 </w:ftr>"""
             entries["word/footer1.xml"] = footerXml.toByteArray(Charsets.UTF_8)
             contentOverrides.append("""<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>""")
             docRels.append("""<Relationship Id="rIdFooter1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>""")
+            if (hasCoverBlock) {
+                entries["word/footer_first.xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:ftr>""".toByteArray(Charsets.UTF_8)
+                contentOverrides.append("""<Override PartName="/word/footer_first.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>""")
+                docRels.append("""<Relationship Id="rIdFooterFirst" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer_first.xml"/>""")
+            }
         }
 
         val addedExts = HashSet<String>()
@@ -402,7 +465,21 @@ object DocxProEngine {
             val raw = lines[i].trimEnd()
             val trimmed = raw.trim()
 
-            // 1. KPI strip `[[KPI: 1.2B | Doanh thu || +18% | Tăng trưởng]]` or Two-column borderless block `[[ left || right ]]`
+            // 0. Fenced code block ```lang ... ```
+            if (trimmed.startsWith("```")) {
+                val lang = trimmed.removePrefix("```").trim()
+                val codeLines = mutableListOf<String>()
+                i++
+                while (i < lines.size && !lines[i].trim().startsWith("```")) {
+                    codeLines.add(lines[i].trimEnd())
+                    i++
+                }
+                sb.append(codeBlockXml(lang, codeLines, preset, printableTwips))
+                if (i < lines.size) i++
+                continue
+            }
+
+            // 1. Special blocks: [[COVER: ...]], [[KPI: ...]], or [[ left || right ]]
             if (trimmed.startsWith("[[")) {
                 val blockBuf = StringBuilder(trimmed.removePrefix("[["))
                 while (!blockBuf.contains("]]") && i + 1 < lines.size) {
@@ -410,38 +487,62 @@ object DocxProEngine {
                     blockBuf.append("\n").append(lines[i])
                 }
                 val inner = blockBuf.toString().substringBefore("]]").trim()
-                if (inner.startsWith("KPI:", ignoreCase = true)) {
-                    val cards = inner.removeRange(0, 4).split("||").mapNotNull { seg ->
-                        val kv = seg.split("|", limit = 2)
-                        val v = kv.getOrNull(0)?.trim().orEmpty()
-                        val l = kv.getOrNull(1)?.trim().orEmpty()
-                        if (v.isNotEmpty()) v to l else null
+                when {
+                    inner.startsWith("COVER:", ignoreCase = true) -> {
+                        val parts = inner.removeRange(0, 6).split("|").map { it.trim() }
+                        val coverTitle = parts.getOrNull(0).orEmpty()
+                        val coverSub = parts.getOrNull(1).orEmpty()
+                        val coverMeta = parts.drop(2).filter { it.isNotBlank() }.joinToString("  •  ")
+                        sb.append(coverBannerXml(coverTitle, coverSub, coverMeta, preset, printableTwips))
                     }
-                    if (cards.isNotEmpty()) {
-                        sb.append(kpiStripTableXml(cards.take(4), preset, printableTwips))
+                    inner.startsWith("KPI:", ignoreCase = true) -> {
+                        val cards = inner.removeRange(0, 4).split("||").mapNotNull { seg ->
+                            val kv = seg.split("|", limit = 2)
+                            val v = kv.getOrNull(0)?.trim().orEmpty()
+                            val l = kv.getOrNull(1)?.trim().orEmpty()
+                            if (v.isNotEmpty()) v to l else null
+                        }
+                        if (cards.isNotEmpty()) {
+                            sb.append(kpiStripTableXml(cards.take(4), preset, printableTwips))
+                        }
                     }
-                } else {
-                    val parts = inner.split("||", limit = 2)
-                    val leftLines = parts.getOrElse(0) { "" }.trim().lines()
-                    val rightLines = parts.getOrElse(1) { "" }.trim().lines()
-                    sb.append(twoColBorderlessTableXml(leftLines, rightLines, preset, printableTwips))
+                    else -> {
+                        val parts = inner.split("||", limit = 2)
+                        val leftLines = parts.getOrElse(0) { "" }.trim().lines()
+                        val rightLines = parts.getOrElse(1) { "" }.trim().lines()
+                        sb.append(twoColBorderlessTableXml(leftLines, rightLines, preset, printableTwips))
+                    }
                 }
                 i++
                 continue
             }
 
-            // 2. Markdown table `| col1 | col2 |`
+            // 2. Markdown table `| col1 | col2 |` with optional alignment row `:---`, `:---:`, `---:`
             if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
                 val tableLines = mutableListOf<String>()
                 while (i < lines.size && lines[i].trim().startsWith("|") && lines[i].trim().endsWith("|")) {
                     tableLines.add(lines[i].trim())
                     i++
                 }
+                val sepRegex = Regex("""^\|[\s\-:|]+\|$""")
+                var colAlignments: List<String> = emptyList()
+                val sepLine = tableLines.firstOrNull { sepRegex.matches(it) }
+                if (sepLine != null) {
+                    colAlignments = sepLine.trim('|').split('|').map { cell ->
+                        val c = cell.trim()
+                        when {
+                            c.startsWith(":") && c.endsWith(":") -> "center"
+                            c.endsWith(":") -> "right"
+                            c.startsWith(":") -> "left"
+                            else -> ""
+                        }
+                    }
+                }
                 val parsedRows = tableLines
-                    .filterNot { it.matches(Regex("""^\|[\s\-:|]+\|$""")) }
+                    .filterNot { sepRegex.matches(it) }
                     .map { row -> row.trim('|').split('|').map { it.trim() } }
                 if (parsedRows.isNotEmpty()) {
-                    sb.append(styledTableXml(parsedRows, preset, printableTwips))
+                    sb.append(styledTableXml(parsedRows, colAlignments, preset, printableTwips))
                 }
                 continue
             }
@@ -472,20 +573,22 @@ object DocxProEngine {
                 }
             }
 
-            // 4. Standard lines, callout boxes, page breaks, numbered & bulleted lists
+            // 4. Standard lines, callout boxes, page breaks, checklists, numbered & bulleted lists
             val numberedMatch = Regex("""^(\d+)\.\s+(.+)$""").find(content)
+            val checkedMatch = Regex("""^[-*]\s+\[[xX]\]\s+(.+)$""").find(content)
+            val uncheckedMatch = Regex("""^[-*]\s+\[\s\]\s+(.+)$""").find(content)
             when {
                 content.isBlank() -> sb.append("<w:p><w:pPr><w:spacing w:after=\"80\"/></w:pPr></w:p>")
                 content.equals("[pagebreak]", ignoreCase = true) -> {
                     sb.append("""<w:p><w:r><w:br w:type="page"/></w:r></w:p>""")
                 }
-                content.startsWith("> ") -> {
-                    val quoteLines = mutableListOf(content.removePrefix("> ").trim())
-                    while (i + 1 < lines.size && lines[i + 1].trim().startsWith("> ")) {
+                content.startsWith("> ") || content == ">" -> {
+                    val quoteLines = mutableListOf(content.removePrefix(">").trim())
+                    while (i + 1 < lines.size && (lines[i + 1].trim().startsWith("> ") || lines[i + 1].trim() == ">")) {
                         i++
-                        quoteLines.add(lines[i].trim().removePrefix("> ").trim())
+                        quoteLines.add(lines[i].trim().removePrefix(">").trim())
                     }
-                    sb.append(calloutBoxXml(quoteLines, preset, printableTwips))
+                    sb.append(calloutBoxXml(quoteLines.filter { it.isNotEmpty() }, preset, printableTwips))
                 }
                 content == "---" || content == "***" -> {
                     sb.append("""<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="4" w:color="94A3B8"/></w:pBdr><w:spacing w:before="80" w:after="120"/></w:pPr></w:p>""")
@@ -500,8 +603,9 @@ object DocxProEngine {
                             align = hAlign,
                             forceBold = true,
                             colorHex = preset.headingColorHex,
-                            spaceBefore = 180,
+                            spaceBefore = 200,
                             spaceAfter = 140,
+                            bottomBorderHex = if (preset.id in setOf("report", "executive", "emerald")) preset.accentHex else null,
                         ),
                     )
                 }
@@ -527,9 +631,34 @@ object DocxProEngine {
                             sizeHalfPts = preset.bodyHalfPts + 2,
                             align = if (trimmed.startsWith("[")) align else "left",
                             forceBold = true,
-                            colorHex = preset.headingColorHex,
+                            colorHex = preset.accentHex,
                             spaceBefore = 120,
                             spaceAfter = 80,
+                        ),
+                    )
+                }
+                checkedMatch != null -> {
+                    sb.append(
+                        paragraphXml(
+                            "☑ ${checkedMatch.groupValues[1].trim()}",
+                            preset,
+                            sizeHalfPts = preset.bodyHalfPts,
+                            align = align,
+                            colorHex = "065F46",
+                            leftIndent = 360,
+                            spaceAfter = 90,
+                        ),
+                    )
+                }
+                uncheckedMatch != null -> {
+                    sb.append(
+                        paragraphXml(
+                            "☐ ${uncheckedMatch.groupValues[1].trim()}",
+                            preset,
+                            sizeHalfPts = preset.bodyHalfPts,
+                            align = align,
+                            leftIndent = 360,
+                            spaceAfter = 90,
                         ),
                     )
                 }
@@ -574,12 +703,135 @@ object DocxProEngine {
         return sb.toString()
     }
 
+    private fun coverBannerXml(
+        title: String,
+        subtitle: String,
+        meta: String,
+        preset: DocxPresetConfig,
+        printableTwips: Int,
+    ): String {
+        val titleP = paragraphXml(
+            text = title.ifBlank { "Executive Document" },
+            preset = preset,
+            sizeHalfPts = 44, // 22pt
+            align = "left",
+            forceBold = true,
+            colorHex = "FFFFFF",
+            spaceBefore = 80,
+            spaceAfter = 100,
+        )
+        val subP = if (subtitle.isNotBlank()) {
+            paragraphXml(
+                text = subtitle,
+                preset = preset,
+                sizeHalfPts = 26, // 13pt
+                align = "left",
+                colorHex = "E2E8F0",
+                spaceBefore = 40,
+                spaceAfter = 120,
+            )
+        } else {
+            ""
+        }
+        val metaP = if (meta.isNotBlank()) {
+            paragraphXml(
+                text = meta,
+                preset = preset,
+                sizeHalfPts = 20, // 10pt
+                align = "left",
+                colorHex = "CBD5E1",
+                spaceBefore = 80,
+                spaceAfter = 40,
+            )
+        } else {
+            ""
+        }
+        return """<w:tbl>
+  <w:tblPr>
+    <w:tblW w:w="$printableTwips" w:type="dxa"/>
+    <w:tblBorders>
+      <w:top w:val="none"/><w:right w:val="none"/><w:left w:val="single" w:sz="36" w:space="0" w:color="${preset.accentHex}"/>
+      <w:bottom w:val="single" w:sz="24" w:space="0" w:color="${preset.accentHex}"/>
+    </w:tblBorders>
+    <w:tblCellMar><w:top w:w="380" w:type="dxa"/><w:left w:w="320" w:type="dxa"/><w:bottom w:w="380" w:type="dxa"/><w:right w:w="320" w:type="dxa"/></w:tblCellMar>
+  </w:tblPr>
+  <w:tblGrid><w:gridCol w:w="$printableTwips"/></w:tblGrid>
+  <w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w="$printableTwips" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="${preset.headingColorHex}"/></w:tcPr>$titleP$subP$metaP</w:tc></w:tr>
+</w:tbl>
+<w:p><w:pPr><w:spacing w:after="160"/></w:pPr></w:p>"""
+    }
+
+    private fun codeBlockXml(
+        lang: String,
+        codeLines: List<String>,
+        preset: DocxPresetConfig,
+        printableTwips: Int,
+    ): String {
+        val headerP = if (lang.isNotBlank()) {
+            """<w:p><w:pPr><w:spacing w:before="20" w:after="60"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New" w:cs="Courier New"/><w:b/><w:sz w:val="17"/><w:color w:val="${preset.accentHex}"/></w:rPr><w:t>${xmlEscape(lang.uppercase())}</w:t></w:r></w:p>"""
+        } else {
+            ""
+        }
+        val bodyPs = codeLines.ifEmpty { listOf(" ") }.joinToString("") { line ->
+            """<w:p><w:pPr><w:spacing w:before="0" w:after="20" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New" w:cs="Courier New"/><w:sz w:val="19"/><w:color w:val="1E293B"/></w:rPr><w:t xml:space="preserve">${xmlEscape(line.ifEmpty { " " })}</w:t></w:r></w:p>"""
+        }
+        return """<w:tbl>
+  <w:tblPr>
+    <w:tblW w:w="$printableTwips" w:type="dxa"/>
+    <w:tblBorders>
+      <w:top w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+      <w:bottom w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+      <w:right w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
+      <w:left w:val="single" w:sz="18" w:space="0" w:color="64748B"/>
+    </w:tblBorders>
+    <w:tblCellMar><w:top w:w="100" w:type="dxa"/><w:left w:w="160" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar>
+  </w:tblPr>
+  <w:tblGrid><w:gridCol w:w="$printableTwips"/></w:tblGrid>
+  <w:tr><w:tc><w:tcPr><w:tcW w:w="$printableTwips" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="F8FAFC"/></w:tcPr>$headerP$bodyPs</w:tc></w:tr>
+</w:tbl>
+<w:p><w:pPr><w:spacing w:after="100"/></w:pPr></w:p>"""
+    }
+
     private fun calloutBoxXml(
         quoteLines: List<String>,
         preset: DocxPresetConfig,
         printableTwips: Int,
     ): String {
-        val innerP = quoteLines.joinToString("") { q ->
+        val first = quoteLines.firstOrNull().orEmpty()
+        val tagMatch = Regex("""^\[!(NOTE|INFO|WARNING|CAUTION|SUCCESS|CHECK|TIP|IMPORTANT)\]\s*(.*)$""", RegexOption.IGNORE_CASE).find(first)
+        val (borderHex, fillHex, badgeLabel, bodyLines) = if (tagMatch != null) {
+            val tag = tagMatch.groupValues[1].uppercase()
+            val restFirst = tagMatch.groupValues[2].trim()
+            val linesRest = buildList {
+                if (restFirst.isNotBlank()) add(restFirst)
+                addAll(quoteLines.drop(1))
+            }
+            when (tag) {
+                "WARNING", "CAUTION" -> CalloutStyle("D97706", "FFFBEB", "CẢNH BÁO / $tag", linesRest)
+                "SUCCESS", "CHECK" -> CalloutStyle("059669", "ECFDF5", "ĐẠT / $tag", linesRest)
+                "TIP" -> CalloutStyle("7C3AED", "F5F3FF", "GỢI Ý / TIP", linesRest)
+                "IMPORTANT" -> CalloutStyle("DC2626", "FEF2F2", "QUAN TRỌNG", linesRest)
+                else -> CalloutStyle("2563EB", "EFF6FF", "GHI CHÚ / $tag", linesRest)
+            }
+        } else {
+            CalloutStyle(preset.accentHex, preset.accentSoftHex, null, quoteLines)
+        }
+
+        val headerBadge = if (badgeLabel != null) {
+            paragraphXml(
+                text = badgeLabel,
+                preset = preset,
+                sizeHalfPts = (preset.bodyHalfPts - 2).coerceAtLeast(18),
+                align = "left",
+                forceBold = true,
+                colorHex = borderHex,
+                spaceBefore = 20,
+                spaceAfter = 40,
+            )
+        } else {
+            ""
+        }
+        val innerP = (bodyLines.ifEmpty { listOf(" ") }).joinToString("") { q ->
             paragraphXml(
                 text = q,
                 preset = preset,
@@ -595,15 +847,22 @@ object DocxProEngine {
     <w:tblW w:w="$printableTwips" w:type="dxa"/>
     <w:tblBorders>
       <w:top w:val="none"/><w:bottom w:val="none"/><w:right w:val="none"/>
-      <w:left w:val="single" w:sz="24" w:space="0" w:color="${preset.headingColorHex}"/>
+      <w:left w:val="single" w:sz="24" w:space="0" w:color="$borderHex"/>
     </w:tblBorders>
     <w:tblCellMar><w:top w:w="100" w:type="dxa"/><w:left w:w="180" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/><w:right w:w="140" w:type="dxa"/></w:tblCellMar>
   </w:tblPr>
   <w:tblGrid><w:gridCol w:w="$printableTwips"/></w:tblGrid>
-  <w:tr><w:tc><w:tcPr><w:tcW w:w="$printableTwips" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="EFF6FF"/></w:tcPr>$innerP</w:tc></w:tr>
+  <w:tr><w:trPr><w:cantSplit/></w:trPr><w:tc><w:tcPr><w:tcW w:w="$printableTwips" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="$fillHex"/></w:tcPr>$headerBadge$innerP</w:tc></w:tr>
 </w:tbl>
 <w:p><w:pPr><w:spacing w:after="100"/></w:pPr></w:p>"""
     }
+
+    private data class CalloutStyle(
+        val borderHex: String,
+        val fillHex: String,
+        val badgeLabel: String?,
+        val lines: List<String>,
+    )
 
     private fun kpiStripTableXml(
         cards: List<Pair<String, String>>,
@@ -613,24 +872,24 @@ object DocxProEngine {
         val colW = printableTwips / cards.size.coerceAtLeast(1)
         val grid = cards.joinToString("") { """<w:gridCol w:w="$colW"/>""" }
         val cells = cards.joinToString("") { (value, label) ->
-            val valP = paragraphXml(value, preset, preset.bodyHalfPts + 6, align = "center", forceBold = true, colorHex = preset.headingColorHex, spaceAfter = 20)
+            val valP = paragraphXml(value, preset, preset.bodyHalfPts + 8, align = "center", forceBold = true, colorHex = preset.accentHex, spaceAfter = 20)
             val lblP = paragraphXml(label, preset, (preset.bodyHalfPts - 4).coerceAtLeast(16), align = "center", colorHex = "475569", spaceAfter = 20)
-            """<w:tc><w:tcPr><w:tcW w:w="$colW" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/></w:tcPr>$valP$lblP</w:tc>"""
+            """<w:tc><w:tcPr><w:tcW w:w="$colW" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="${preset.accentSoftHex}"/></w:tcPr>$valP$lblP</w:tc>"""
         }
         return """<w:tbl>
   <w:tblPr>
     <w:tblW w:w="$printableTwips" w:type="dxa"/>
     <w:tblBorders>
-      <w:top w:val="single" w:sz="6" w:space="0" w:color="CBD5E1"/>
+      <w:top w:val="single" w:sz="12" w:space="0" w:color="${preset.accentHex}"/>
       <w:bottom w:val="single" w:sz="6" w:space="0" w:color="CBD5E1"/>
       <w:left w:val="single" w:sz="6" w:space="0" w:color="CBD5E1"/>
       <w:right w:val="single" w:sz="6" w:space="0" w:color="CBD5E1"/>
-      <w:insideV w:val="single" w:sz="8" w:space="0" w:color="FFFFFF"/>
+      <w:insideV w:val="single" w:sz="10" w:space="0" w:color="FFFFFF"/>
     </w:tblBorders>
-    <w:tblCellMar><w:top w:w="100" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:bottom w:w="100" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar>
+    <w:tblCellMar><w:top w:w="110" w:type="dxa"/><w:left w:w="100" w:type="dxa"/><w:bottom w:w="110" w:type="dxa"/><w:right w:w="100" w:type="dxa"/></w:tblCellMar>
   </w:tblPr>
   <w:tblGrid>$grid</w:tblGrid>
-  <w:tr>$cells</w:tr>
+  <w:tr><w:trPr><w:cantSplit/></w:trPr>$cells</w:tr>
 </w:tbl>
 <w:p><w:pPr><w:spacing w:after="120"/></w:pPr></w:p>"""
     }
@@ -681,7 +940,7 @@ object DocxProEngine {
     </w:tblBorders>
   </w:tblPr>
   <w:tblGrid><w:gridCol w:w="$colW"/><w:gridCol w:w="$colW"/></w:tblGrid>
-  <w:tr>
+  <w:tr><w:trPr><w:cantSplit/></w:trPr>
     <w:tc><w:tcPr><w:tcW w:w="$colW" w:type="dxa"/></w:tcPr>${cellParagraphs(leftLines)}</w:tc>
     <w:tc><w:tcPr><w:tcW w:w="$colW" w:type="dxa"/></w:tcPr>${cellParagraphs(rightLines)}</w:tc>
   </w:tr>
@@ -691,6 +950,7 @@ object DocxProEngine {
 
     private fun styledTableXml(
         rows: List<List<String>>,
+        colAlignments: List<String>,
         preset: DocxPresetConfig,
         printableTwips: Int,
     ): String {
@@ -699,34 +959,60 @@ object DocxProEngine {
         val grid = (0 until cols).joinToString("") { """<w:gridCol w:w="$colW"/>""" }
         val trs = rows.mapIndexed { rIdx, row ->
             val isHeader = rIdx == 0
-            val fill = if (isHeader) preset.tableHeaderFillHex else if (rIdx % 2 == 0) "F8FAFC" else "FFFFFF"
-            val textColor = if (isHeader) preset.tableHeaderTextHex else null
+            val firstCellPlain = row.firstOrNull().orEmpty().replace("**", "").trim()
+            val isTotalRow = !isHeader && (
+                firstCellPlain.startsWith("Tổng", ignoreCase = true) ||
+                    firstCellPlain.startsWith("Total", ignoreCase = true) ||
+                    firstCellPlain.startsWith("Cộng", ignoreCase = true)
+                )
+            val fill = when {
+                isHeader -> preset.tableHeaderFillHex
+                isTotalRow -> "E2E8F0"
+                rIdx % 2 == 0 -> "F8FAFC"
+                else -> "FFFFFF"
+            }
+            val textColor = when {
+                isHeader -> preset.tableHeaderTextHex
+                isTotalRow -> preset.headingColorHex
+                else -> null
+            }
+            val trPr = buildString {
+                append("<w:trPr><w:cantSplit/>")
+                if (isHeader) append("<w:tblHeader/>")
+                append("</w:trPr>")
+            }
             val cells = (0 until cols).joinToString("") { cIdx ->
                 val raw = row.getOrElse(cIdx) { "" }
-                val cleanNum = raw.replace(",", "").replace(".", "").trim()
+                val cleanNum = raw.replace(",", "").replace(".", "").replace("₫", "").replace("$", "").trim()
                 val isNumCell = !isHeader && raw.isNotBlank() && cleanNum.all { it.isDigit() || it == '-' || it == '%' }
-                val cellAlign = if (isHeader) "center" else if (isNumCell) "right" else "left"
+                val mdAlign = colAlignments.getOrNull(cIdx).orEmpty()
+                val cellAlign = when {
+                    isHeader -> mdAlign.ifBlank { "center" }
+                    mdAlign.isNotBlank() -> mdAlign
+                    isNumCell -> "right"
+                    else -> "left"
+                }
                 val pXml = paragraphXml(
                     text = raw,
                     preset = preset,
                     sizeHalfPts = (preset.bodyHalfPts - 2).coerceAtLeast(18),
                     align = cellAlign,
-                    forceBold = isHeader,
+                    forceBold = isHeader || isTotalRow,
                     colorHex = textColor,
                     spaceAfter = 40,
                 )
                 """<w:tc><w:tcPr><w:tcW w:w="$colW" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="$fill"/></w:tcPr>$pXml</w:tc>"""
             }
-            """<w:tr>$cells</w:tr>"""
+            """<w:tr>$trPr$cells</w:tr>"""
         }.joinToString("")
 
         return """<w:tbl>
   <w:tblPr>
     <w:tblW w:w="$printableTwips" w:type="dxa"/>
     <w:tblBorders>
-      <w:top w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>
+      <w:top w:val="single" w:sz="6" w:space="0" w:color="94A3B8"/>
       <w:left w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>
-      <w:bottom w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>
+      <w:bottom w:val="single" w:sz="6" w:space="0" w:color="94A3B8"/>
       <w:right w:val="single" w:sz="4" w:space="0" w:color="94A3B8"/>
       <w:insideH w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
       <w:insideV w:val="single" w:sz="4" w:space="0" w:color="CBD5E1"/>
@@ -752,17 +1038,30 @@ object DocxProEngine {
         leftIndent: Int = 0,
         spaceBefore: Int = 0,
         spaceAfter: Int = 100,
+        bottomBorderHex: String? = null,
     ): String {
         val indAttr = if (leftIndent > 0) """<w:ind w:left="$leftIndent"/>""" else ""
-        val pPr = """<w:pPr><w:spacing w:before="$spaceBefore" w:after="$spaceAfter" w:line="288" w:lineRule="auto"/>$indAttr<w:jc w:val="$align"/></w:pPr>"""
+        val bdrAttr = if (!bottomBorderHex.isNullOrBlank()) {
+            """<w:pBdr><w:bottom w:val="single" w:sz="8" w:space="4" w:color="$bottomBorderHex"/></w:pBdr>"""
+        } else {
+            ""
+        }
+        val pPr = """<w:pPr>$bdrAttr<w:spacing w:before="$spaceBefore" w:after="$spaceAfter" w:line="288" w:lineRule="auto"/>$indAttr<w:jc w:val="$align"/></w:pPr>"""
         val runs = parseInlineRuns(text, forceBold).joinToString("") { seg ->
+            val font = if (seg.code) "Courier New" else preset.fontName
             val rPr = buildString {
-                append("""<w:rFonts w:ascii="${preset.fontName}" w:hAnsi="${preset.fontName}" w:cs="${preset.fontName}"/>""")
+                append("""<w:rFonts w:ascii="$font" w:hAnsi="$font" w:cs="$font"/>""")
                 if (seg.bold) append("<w:b/>")
                 if (seg.italic) append("<w:i/>")
-                if (seg.underline) append("<w:u w:val=\"single\"/>")
-                append("""<w:sz w:val="$sizeHalfPts"/><w:szCs w:val="$sizeHalfPts"/>""")
-                if (!colorHex.isNullOrBlank()) append("""<w:color w:val="$colorHex"/>""")
+                if (seg.underline || seg.link) append("<w:u w:val=\"single\"/>")
+                if (seg.strike) append("<w:strike/>")
+                val effSz = if (seg.code) (sizeHalfPts - 2).coerceAtLeast(16) else sizeHalfPts
+                append("""<w:sz w:val="$effSz"/><w:szCs w:val="$effSz"/>""")
+                when {
+                    seg.link -> append("""<w:color w:val="2563EB"/>""")
+                    seg.code -> append("""<w:color w:val="0F172A"/><w:shd w:val="clear" w:color="auto" w:fill="F1F5F9"/>""")
+                    !colorHex.isNullOrBlank() -> append("""<w:color w:val="$colorHex"/>""")
+                }
             }
             """<w:r><w:rPr>$rPr</w:rPr><w:t xml:space="preserve">${xmlEscape(seg.text)}</w:t></w:r>"""
         }
@@ -774,10 +1073,13 @@ object DocxProEngine {
         val bold: Boolean = false,
         val italic: Boolean = false,
         val underline: Boolean = false,
+        val strike: Boolean = false,
+        val code: Boolean = false,
+        val link: Boolean = false,
     )
 
     private fun parseInlineRuns(input: String, forceBold: Boolean): List<InlineRun> {
-        val tokenRegex = Regex("""(\*\*[^*]+\*\*|__[^_]+__|\*[^*]+\*)""")
+        val tokenRegex = Regex("""(\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|`[^`]+`|\[[^\]]+\]\(https?://[^)]+\)|\*[^*]+\*)""")
         val out = mutableListOf<InlineRun>()
         var idx = 0
         for (m in tokenRegex.findAll(input)) {
@@ -790,6 +1092,14 @@ object DocxProEngine {
                     out.add(InlineRun(raw.removeSurrounding("**"), bold = true))
                 raw.startsWith("__") && raw.endsWith("__") ->
                     out.add(InlineRun(raw.removeSurrounding("__"), bold = forceBold, underline = true))
+                raw.startsWith("~~") && raw.endsWith("~~") ->
+                    out.add(InlineRun(raw.removeSurrounding("~~"), bold = forceBold, strike = true))
+                raw.startsWith("`") && raw.endsWith("`") ->
+                    out.add(InlineRun(raw.removeSurrounding("`"), bold = forceBold, code = true))
+                raw.startsWith("[") && raw.contains("](") -> {
+                    val lbl = raw.substringAfter("[").substringBefore("](")
+                    out.add(InlineRun(lbl, bold = forceBold, link = true))
+                }
                 raw.startsWith("*") && raw.endsWith("*") ->
                     out.add(InlineRun(raw.removeSurrounding("*"), bold = forceBold, italic = true))
             }
@@ -875,7 +1185,6 @@ object DocxProEngine {
             val combined = tNodes.joinToString("") { it.textContent.orEmpty() }
             if (replacements.keys.none { combined.contains(it, ignoreCase = false) }) continue
 
-            // First try per-run replacement; if placeholder spanned multiple runs, consolidate cleanly
             var perRunHit = false
             for (t in tNodes) {
                 var text = t.textContent ?: continue

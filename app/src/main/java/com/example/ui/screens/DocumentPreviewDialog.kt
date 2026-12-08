@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material.icons.rounded.ZoomOut
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -869,6 +870,11 @@ private fun XlsxChartsGallery(
                     .border(1.dp, colors.border, RoundedCornerShape(16.dp))
                     .padding(14.dp),
             ) {
+                val seriesSummary = if (chart.extraSeries.isEmpty()) {
+                    chart.seriesName
+                } else {
+                    (listOf(chart.seriesName) + chart.extraSeries.map { it.name }).joinToString(" vs ")
+                }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth(),
@@ -881,7 +887,7 @@ private fun XlsxChartsGallery(
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = "${chart.sheetName} • ${chart.seriesName} • ${chart.chartType.uppercase()}",
+                            text = "${chart.sheetName} • $seriesSummary • ${chart.chartType.uppercase()}",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.textSecondary,
                         )
@@ -890,8 +896,9 @@ private fun XlsxChartsGallery(
                 Spacer(Modifier.height(12.dp))
 
                 when (chart.chartType.lowercase()) {
-                    "pie" -> PieChartCanvas(chart = chart)
-                    "line" -> LineChartCanvas(chart = chart)
+                    "pie", "doughnut" -> PieChartCanvas(chart = chart)
+                    "line", "area" -> LineChartCanvas(chart = chart)
+                    "hbar" -> HorizontalBarChartCanvas(chart = chart)
                     else -> BarChartCanvas(chart = chart)
                 }
 
@@ -929,6 +936,58 @@ private fun XlsxChartsGallery(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HorizontalBarChartCanvas(chart: XlsxChartPreviewData) {
+    val colors = LocalNexoColors.current
+    val maxVal = (chart.values.maxOfOrNull { kotlin.math.abs(it) } ?: 1.0).coerceAtLeast(1.0)
+    val numFmt = remember { DecimalFormat("#,##0.##") }
+    Column(
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        chart.categories.take(8).forEachIndexed { idx, cat ->
+            val v = chart.values.getOrNull(idx) ?: 0.0
+            val frac = (kotlin.math.abs(v) / maxVal).toFloat().coerceIn(0.03f, 1f)
+            val barColor = CHART_PALETTE[idx % CHART_PALETTE.size]
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = cat,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.width(86.dp),
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(16.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(colors.surfaceElevated),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(frac)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(barColor),
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = numFmt.format(v),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
         }
     }
@@ -1379,6 +1438,39 @@ private fun slidePaletteFor(themeId: String): SlidePalette = when (themeId.lower
         cardBorder = Color(0xFFFED7AA),
         muted = Color(0xFF78716C),
     )
+    "midnight" -> SlidePalette(
+        bg = Color(0xFF0B0F19),
+        coverBg = Color(0xFF05070E),
+        accent = Color(0xFF8B5CF6),
+        accentSoft = Color(0xFF1E1B4B),
+        title = Color(0xFFF8FAFC),
+        body = Color(0xFFCBD5E1),
+        cardFill = Color(0xFF13192B),
+        cardBorder = Color(0xFF2E2A4F),
+        muted = Color(0xFF94A3B8),
+    )
+    "corporate" -> SlidePalette(
+        bg = Color(0xFFF8FAFC),
+        coverBg = Color(0xFF4C0519),
+        accent = Color(0xFF9F1239),
+        accentSoft = Color(0xFFFFE4E6),
+        title = Color(0xFF1E293B),
+        body = Color(0xFF334155),
+        cardFill = Color(0xFFFFFFFF),
+        cardBorder = Color(0xFFFECDD3),
+        muted = Color(0xFF64748B),
+    )
+    "ocean" -> SlidePalette(
+        bg = Color(0xFFF0FDFA),
+        coverBg = Color(0xFF134E4A),
+        accent = Color(0xFF0F766E),
+        accentSoft = Color(0xFFCCFBF1),
+        title = Color(0xFF134E4A),
+        body = Color(0xFF1E293B),
+        cardFill = Color(0xFFFFFFFF),
+        cardBorder = Color(0xFF99F6E4),
+        muted = Color(0xFF475569),
+    )
     else -> SlidePalette(
         bg = Color(0xFFF8FAFC),
         coverBg = Color(0xFF0F172A),
@@ -1460,7 +1552,7 @@ private fun PptxPreviewViewer(
                 slide = currentSlide,
                 totalSlides = slideCards.size,
             )
-            if (currentSlide.bullets.isNotEmpty() || currentSlide.subtitle.isNotBlank()) {
+            if (currentSlide.bullets.isNotEmpty() || currentSlide.subtitle.isNotBlank() || currentSlide.speakerNotes.isNotBlank()) {
                 Spacer(Modifier.height(12.dp))
                 Surface(
                     shape = RoundedCornerShape(14.dp),
@@ -1496,6 +1588,14 @@ private fun PptxPreviewViewer(
                         currentSlide.rightBullets.forEach { b ->
                             Text(
                                 text = "• $b",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary,
+                            )
+                        }
+                        if (currentSlide.speakerNotes.isNotBlank()) {
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp), color = colors.border)
+                            Text(
+                                text = "Speaker Notes: ${currentSlide.speakerNotes}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.textSecondary,
                             )
@@ -1558,8 +1658,8 @@ private fun PptxSlideVisualCard(
     totalSlides: Int,
 ) {
     val p = slidePaletteFor(slide.themeId)
-    val isCover = slide.layoutHint == "cover"
-    val cardBg = if (isCover) p.coverBg else p.bg
+    val isDarkFull = slide.layoutHint == "cover" || slide.layoutHint == "section"
+    val cardBg = if (isDarkFull) p.coverBg else p.bg
 
     Box(
         modifier = Modifier
@@ -1569,7 +1669,7 @@ private fun PptxSlideVisualCard(
             .background(cardBg)
             .border(1.dp, p.cardBorder, RoundedCornerShape(12.dp)),
     ) {
-        if (isCover) {
+        if (isDarkFull) {
             Row(modifier = Modifier.fillMaxSize()) {
                 Box(
                     modifier = Modifier
@@ -1584,6 +1684,22 @@ private fun PptxSlideVisualCard(
                         .fillMaxHeight()
                         .padding(horizontal = 18.dp, vertical = 14.dp),
                 ) {
+                    if (slide.layoutHint == "section" && slide.subtitle.isNotBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(p.accent)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        ) {
+                            Text(
+                                text = slide.subtitle.lines().firstOrNull().orEmpty(),
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                    }
                     Text(
                         text = slide.title,
                         color = Color.White,
@@ -1600,7 +1716,7 @@ private fun PptxSlideVisualCard(
                             .height(3.dp)
                             .background(p.accent, RoundedCornerShape(2.dp)),
                     )
-                    if (slide.subtitle.isNotBlank()) {
+                    if (slide.layoutHint == "cover" && slide.subtitle.isNotBlank()) {
                         Spacer(Modifier.height(8.dp))
                         Text(
                             text = slide.subtitle,
@@ -1703,6 +1819,146 @@ private fun PptxSlideVisualCard(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
+                                }
+                            }
+                        }
+
+                        "quote" -> {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(p.cardFill)
+                                    .border(1.dp, p.accent, RoundedCornerShape(8.dp))
+                                    .padding(10.dp),
+                            ) {
+                                Column(verticalArrangement = Arrangement.Center) {
+                                    Text(
+                                        text = "“${slide.bullets.firstOrNull().orEmpty()}”",
+                                        color = p.title,
+                                        fontSize = 11.sp,
+                                        lineHeight = 15.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 4,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    slide.bullets.getOrNull(1)?.let { auth ->
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = auth,
+                                            color = p.accent,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            textAlign = TextAlign.End,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        "bento" -> {
+                            val cards = slide.bentoCards.take(4)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                            ) {
+                                cards.forEach { card ->
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(p.cardFill)
+                                            .border(0.8.dp, p.cardBorder, RoundedCornerShape(6.dp))
+                                            .padding(6.dp),
+                                    ) {
+                                        Text(
+                                            text = card.title,
+                                            color = p.accent,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        card.bullets.take(3).forEach { b ->
+                                            Text(
+                                                text = b,
+                                                color = p.body,
+                                                fontSize = 8.5.sp,
+                                                lineHeight = 11.sp,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        "chart" -> {
+                            val chart = slide.chartData
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth(),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1.4f)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(p.cardFill)
+                                        .border(0.8.dp, p.cardBorder, RoundedCornerShape(6.dp))
+                                        .padding(6.dp),
+                                ) {
+                                    if (chart != null && chart.values.isNotEmpty()) {
+                                        val cMax = chart.values.maxOf { kotlin.math.abs(it) }.coerceAtLeast(1.0)
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            verticalAlignment = Alignment.Bottom,
+                                            modifier = Modifier.fillMaxSize().padding(top = 6.dp),
+                                        ) {
+                                            chart.values.take(6).forEachIndexed { cIdx, v ->
+                                                val hFrac = (kotlin.math.abs(v) / cMax).toFloat().coerceIn(0.12f, 1f)
+                                                Column(
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.Bottom,
+                                                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth(0.65f)
+                                                            .fillMaxHeight(hFrac * 0.78f)
+                                                            .clip(RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp))
+                                                            .background(CHART_PALETTE[cIdx % CHART_PALETTE.size]),
+                                                    )
+                                                    Text(
+                                                        text = chart.categories.getOrElse(cIdx) { "" },
+                                                        color = p.muted,
+                                                        fontSize = 7.5.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (slide.rightBullets.isNotEmpty()) {
+                                    SlideColumnBox(
+                                        lines = slide.rightBullets,
+                                        palette = p,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight(),
+                                    )
                                 }
                             }
                         }

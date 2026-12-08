@@ -445,7 +445,7 @@ object BuiltinToolRegistrar {
                     id = "excel_workbook_tool",
                     displayName = "Excel Workbook Engine",
                     category = ToolCategory.OFFICE,
-                    description = "Structured XLSX workbook tool: create multi-sheet books with formulas/namedRanges/validations/conditional formatting/charts, read sheets, set ranges, append rows, add sheets, inspect structure, audit & recalculate formulas, or evaluate single cells.",
+                    description = "Structured XLSX workbook tool: create executive multi-sheet dashboards with themes, KPI cards, formulas, namedRanges, validations, dataBar/colorScale/cellIs conditional formatting, multi-series & multi-charts (bar/hbar/line/area/pie/doughnut), read sheets, set ranges, append rows, add sheets, inspect structure, audit & recalculate formulas, or evaluate single cells.",
                     parameterSchema = schemaObj(
                         props = mapOf(
                             "action" to propEnum(
@@ -455,7 +455,7 @@ object BuiltinToolRegistrar {
                             "file" to propStr("Target XLSX filename inside workspace (required except for list_functions)"),
                             "sheet" to propStr("Sheet name or 0-based index"),
                             "cell" to propStr("Cell reference such as B2 for evaluate_cell or start cell for set_range"),
-                            "spec" to propObj("Workbook JSON spec with sheets/namedRanges for create_book"),
+                            "spec" to propObj("Workbook JSON spec with theme, namedRanges, sheets (kpis, charts, alerts with dataBar/colorScale, merges, landscape) for create_book"),
                             "rows" to buildJsonObject {
                                 put("type", "array")
                                 put("description", "2D array of cell strings/numbers/formulas for set_range, append_rows, or add_sheet")
@@ -591,19 +591,19 @@ object BuiltinToolRegistrar {
                     id = "word_document_tool",
                     displayName = "Word DOCX Engine",
                     category = ToolCategory.OFFICE,
-                    description = "Create styled DOCX documents, read DOCX content as Markdown, append paragraphs, insert images, or apply A4 page layout in-place.",
+                    description = "Create executive styled DOCX documents (cover banners, KPI strips, semantic callouts, fenced code, aligned/total tables, checklists, images), read DOCX content as Markdown, append paragraphs, insert images, or apply A4 page layout in-place.",
                     parameterSchema = schemaObj(
                         props = mapOf(
                             "action" to propEnum("Action", listOf("create", "read", "append", "add_image", "format_a4")),
                             "file" to propStr("Target DOCX file inside workspace"),
                             "markdown" to propStr("Markdown body for create"),
-                            "preset" to propStr("Preset: official | contract | report | modern"),
+                            "preset" to propStr("Preset: official | contract | report | modern | executive | emerald | minimal"),
                             "header" to propStr("Optional running header"),
                             "footer" to propStr("Optional running footer"),
                             "text" to propStr("Paragraph text for append"),
                             "image_file" to propStr("Workspace image filename for add_image"),
                             "caption" to propStr("Optional image caption"),
-                            "landscape" to propBool("Landscape orientation for format_a4"),
+                            "landscape" to propBool("Landscape orientation for create or format_a4"),
                         ),
                         required = listOf("action", "file"),
                     ),
@@ -622,6 +622,7 @@ object BuiltinToolRegistrar {
                         "create" -> {
                             val md = args.str("markdown") ?: return fail(metadata.id, "Missing 'markdown' for DOCX create.")
                             val preset = args.str("preset") ?: "report"
+                            val land = args["landscape"]?.jsonPrimitive?.booleanOrNull ?: false
                             fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, file, "docx_create") { w ->
                                 DocxProEngine.createProDocx(
                                     markdown = md,
@@ -630,6 +631,7 @@ object BuiltinToolRegistrar {
                                     headerText = args.str("header"),
                                     footerText = args.str("footer"),
                                     workspaceDir = ctx.workspaceDir,
+                                    landscape = land,
                                 )
                             }
                             ok(metadata.id, "Created styled DOCX '${file.name}' (preset=$preset).", listOf(file.name))
@@ -767,13 +769,13 @@ object BuiltinToolRegistrar {
                     id = "powerpoint_deck_tool",
                     displayName = "PowerPoint PPTX Engine",
                     category = ToolCategory.OFFICE,
-                    description = "Create themed 16:9 PPTX slide decks from Markdown, read existing PPTX slides, or insert images onto slides.",
+                    description = "Create executive themed 16:9 PPTX slide decks from Markdown (cover, [section], [quote], KPI cards, 3-4 bento grid cards, ::chart vector charts, ::steps timelines, native tables, images, ::notes presenter notes), read existing PPTX slides, or insert images onto slides.",
                     parameterSchema = schemaObj(
                         props = mapOf(
                             "action" to propEnum("Action", listOf("create", "read_slides", "add_image")),
                             "file" to propStr("Target PPTX file inside workspace"),
                             "markdown" to propStr("Markdown slide deck split by ---"),
-                            "theme" to propStr("Theme: navy | minimal | dark | emerald | warm"),
+                            "theme" to propStr("Theme: navy | minimal | dark | emerald | warm | midnight | corporate | ocean"),
                             "footer" to propStr("Optional slide footer label"),
                             "slide_number" to propInt("1-based slide number for add_image"),
                             "image_file" to propStr("Workspace image filename for add_image"),

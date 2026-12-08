@@ -12,9 +12,12 @@ plugins {
 apply(from = "${rootDir}/gradle/versioning.gradle.kts")
 
 @Suppress("UNCHECKED_CAST")
-val loadAppVersionMap = extra["loadAppVersionMap"] as (java.io.File, String?) -> Map<String, Any>
-val requestedBuildChannel = (project.findProperty("buildChannel")?.toString()) ?: System.getenv("BUILD_CHANNEL")
-val appVersion = loadAppVersionMap(rootDir, requestedBuildChannel)
+val parseAppVersionMap = extra["parseAppVersionMap"] as (String, String?) -> Map<String, Any>
+val requestedBuildChannel = providers.gradleProperty("buildChannel")
+    .orElse(providers.environmentVariable("BUILD_CHANNEL"))
+    .orNull
+val versionJsonText = providers.fileContents(rootProject.layout.projectDirectory.file("version.json")).asText.get()
+val appVersion = parseAppVersionMap(versionJsonText, requestedBuildChannel)
 
 android {
   namespace = "com.example"

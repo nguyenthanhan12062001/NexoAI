@@ -11,13 +11,9 @@ import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import java.io.File
 
-fun loadAppVersionMap(rootDir: File, channelOverride: String?): Map<String, Any> {
-    val versionFile = File(rootDir, "version.json")
-    if (!versionFile.exists()) {
-        throw GradleException("Missing version.json at ${versionFile.absolutePath}")
-    }
+fun parseAppVersionMap(versionJsonText: String, channelOverride: String?): Map<String, Any> {
     @Suppress("UNCHECKED_CAST")
-    val json = JsonSlurper().parse(versionFile) as Map<String, Any>
+    val json = JsonSlurper().parseText(versionJsonText) as Map<String, Any>
     val requested = (channelOverride?.takeIf { it.isNotBlank() }
         ?: (json["activeChannel"] as? String)
         ?: "stable").lowercase()
@@ -36,8 +32,19 @@ fun loadAppVersionMap(rootDir: File, channelOverride: String?): Map<String, Any>
     )
 }
 
+fun loadAppVersionMap(rootDir: File, channelOverride: String?): Map<String, Any> {
+    val versionFile = File(rootDir, "version.json")
+    if (!versionFile.exists()) {
+        throw GradleException("Missing version.json at ${versionFile.absolutePath}")
+    }
+    return parseAppVersionMap(versionFile.readText(Charsets.UTF_8), channelOverride)
+}
+
 extensions.extraProperties["loadAppVersionMap"] = { root: File, ch: String? ->
     loadAppVersionMap(root, ch)
+}
+extensions.extraProperties["parseAppVersionMap"] = { jsonText: String, ch: String? ->
+    parseAppVersionMap(jsonText, ch)
 }
 
 abstract class ValidateVersionHistoryTask : DefaultTask() {

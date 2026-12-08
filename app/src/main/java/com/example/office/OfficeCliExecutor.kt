@@ -454,7 +454,7 @@ class OfficeCliExecutor(
             ?: return CliResult(1, "", "Usage: office docx <create|append|add-image|format-a4|mail-merge> ...")
         return when (sub) {
             "create" -> {
-                val outName = args.getOrNull(1) ?: return CliResult(1, "", "Usage: office docx create <out.docx> --md \"# Title...\" [--preset official|contract|report|modern]")
+                val outName = args.getOrNull(1) ?: return CliResult(1, "", "Usage: office docx create <out.docx> --md \"# Title...\" [--preset official|contract|report|modern|executive|emerald|minimal] [--landscape]")
                 val outFile = resolveSafe(workspaceDir, outName)
                 val md = flagString(args, "--md") ?: flagString(args, "--text")
                     ?: return CliResult(1, "", "Missing --md or --text content")
@@ -464,6 +464,7 @@ class OfficeCliExecutor(
                 val header = flagString(args, "--header")
                 val footer = flagString(args, "--footer")
                 val showPageNums = !args.any { it.equals("--no-page-num", true) }
+                val landscape = args.any { it.equals("--landscape", true) }
                 safeEdit(workspaceId, workspaceDir, outFile, "docx_create") { working ->
                     DocxProEngine.createProDocx(
                         markdown = normalized,
@@ -474,6 +475,7 @@ class OfficeCliExecutor(
                         footerText = footer,
                         showPageNumbers = showPageNums,
                         workspaceDir = workspaceDir,
+                        landscape = landscape,
                     )
                 }
                 CliResult(0, "Created DOCX ${outFile.name} (preset=$preset, ${formatBytes(outFile.length())}).", touchedFiles = listOf(outFile))
@@ -542,7 +544,7 @@ class OfficeCliExecutor(
                 CliResult(0, clipOutput(KotlinOoxmlEngine.readPptxMarkdown(file), 35_000))
             }
             "create" -> {
-                val outName = args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pptx create <out.pptx> --md \"# Slide 1\\n- Point\\n---\\n# Slide 2\" [--theme navy|minimal|dark|emerald|warm] [--footer \"...\"]")
+                val outName = args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pptx create <out.pptx> --md \"# Slide 1\\n- Point\\n---\\n# Slide 2\" [--theme navy|minimal|dark|emerald|warm|midnight|corporate|ocean] [--footer \"...\"]")
                 val outFile = resolveSafe(workspaceDir, outName)
                 val md = (flagString(args, "--md") ?: flagString(args, "--text")
                     ?: return CliResult(1, "", "Missing --md content")).replace("\\n", "\n")
