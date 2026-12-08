@@ -4,6 +4,9 @@
 
 ## Kênh Chính Thức (Stable)
 
+### v1.5.1 (versionCode: 15) — 2026-12-08
+- NexoAI v1.5.1: Chuẩn hóa hệ thống File I/O & Sandbox toàn diện cho Office Engine (khắc phục phân giải đường dẫn, bảo mật sandbox tuyệt đối, thống nhất giữa Office CLI và Workbook Tool) cùng tính năng chọn thư mục/thư mục gốc Workspace tùy chỉnh qua Storage Access Framework.
+
 ### v1.4.0 (versionCode: 11) — 2026-12-08
 - NexoAI v1.4.0: Nâng cấp toàn diện bộ 3 công cụ tạo tài liệu nâng cao — Excel Dashboard (5 bộ theme, thẻ KPI đầu trang, đa biểu đồ & đa chuỗi bar/hbar/line/area/pie/doughnut, dataBar, colorScale, top10, trang ngang), Word Pro (preset executive/emerald/minimal, trang bìa [[COVER:]], hộp callout ngữ nghĩa, code block, checklist, bảng lặp tiêu đề & căn lề), PowerPoint Pro (theme midnight/corporate/ocean, biểu đồ vector OOXML nhúng trong slide, lưới Bento/SWOT, slide section & trích dẫn, Speaker Notes) cùng trình xem trước nâng cấp.
 

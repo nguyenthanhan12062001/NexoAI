@@ -151,6 +151,16 @@ class MainActivity : ComponentActivity() {
                 vm.refreshInstallPermissionState()
             }
 
+            val workspaceFolderLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocumentTree(),
+            ) { uri ->
+                uri?.let {
+                    val flag = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    runCatching { contentResolver.takePersistableUriPermission(it, flag) }
+                    vm.importDirectoryTree(it)
+                }
+            }
+
             LaunchedEffect(statusToast) {
                 statusToast?.let {
                     Toast.makeText(this@MainActivity, it, Toast.LENGTH_SHORT).show()
@@ -374,6 +384,7 @@ class MainActivity : ComponentActivity() {
                                 onCreateWorkspace = vm::createWorkspace,
                                 onRenameWorkspace = vm::renameWorkspace,
                                 onDeleteWorkspace = vm::deleteWorkspace,
+                                onSelectWorkspaceFolder = { workspaceFolderLauncher.launch(null) },
                                 onDismiss = { vm.openWorkspaceSheet(false) },
                             )
                         }

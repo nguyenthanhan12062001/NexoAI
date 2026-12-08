@@ -22,6 +22,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Workspaces
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -30,6 +31,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -58,6 +60,7 @@ fun WorkspaceSheet(
     onCreateWorkspace: (String, String) -> Unit,
     onRenameWorkspace: (String, String) -> Unit,
     onDeleteWorkspace: (String) -> Unit,
+    onSelectWorkspaceFolder: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val colors = LocalNexoColors.current
@@ -93,6 +96,17 @@ fun WorkspaceSheet(
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.textSecondary,
                     )
+                }
+                if (onSelectWorkspaceFolder != null) {
+                    OutlinedButton(
+                        onClick = onSelectWorkspaceFolder,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 44.dp),
+                    ) {
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(text = "Chọn thư mục", maxLines = 1, softWrap = false)
+                    }
                 }
                 Button(
                     onClick = { showCreateDialog = true },

@@ -28,12 +28,24 @@ object ValidationEngine {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun resolveSandboxedPath(workspaceDir: File, rawPath: String): File {
-        val clean = rawPath.trim().removePrefix("./")
+        val clean = rawPath.trim()
         if (clean.isBlank()) throw SecurityException("Empty file path is not allowed")
-        val target = File(workspaceDir, clean).canonicalFile
-        val base = workspaceDir.canonicalFile
-        if (target != base && !target.path.startsWith(base.path + File.separator)) {
-            throw SecurityException("Path escapes workspace sandbox: $rawPath")
+        workspaceDir.mkdirs()
+        val base = workspaceDir.absoluteFile.normalize()
+
+        val target = if (File(clean).isAbsolute) {
+            File(clean).absoluteFile.normalize()
+        } else {
+            val relativeClean = clean.replace('\\', '/').removePrefix("./").removePrefix("/")
+            File(base, relativeClean).absoluteFile.normalize()
+        }
+
+        val basePathStr = base.absolutePath
+        val targetPathStr = target.absolutePath
+
+        val isInside = targetPathStr == basePathStr || targetPathStr.startsWith(basePathStr + File.separator)
+        if (!isInside) {
+            throw SecurityException("Path escapes workspace sandbox: $rawPath (resolved to $targetPathStr outside $basePathStr)")
         }
         return target
     }

@@ -92,15 +92,8 @@ class OfficeCliExecutor(
         }
     }
 
-    private fun resolveSafe(workspaceDir: File, rawPath: String): File {
-        val clean = rawPath.trim().removePrefix("./")
-        val target = File(workspaceDir, clean).canonicalFile
-        val base = workspaceDir.canonicalFile
-        if (target != base && !target.path.startsWith(base.path + File.separator)) {
-            throw SecurityException("Path escapes workspace sandbox: $rawPath")
-        }
-        return target
-    }
+    private fun resolveSafe(workspaceDir: File, rawPath: String): File =
+        com.example.validation.ValidationEngine.resolveSandboxedPath(workspaceDir, rawPath)
 
     private fun requireExistingFile(workspaceDir: File, rawPath: String): File {
         val f = resolveSafe(workspaceDir, rawPath)

@@ -589,6 +589,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun importDirectoryTree(treeUri: Uri) {
+        viewModelScope.launch {
+            val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+            val imported = workspaceRepo.importDirectoryTree(ws.id, treeUri)
+            if (imported.isEmpty()) {
+                _statusToast.value = "Không tìm thấy file hợp lệ trong thư mục"
+                return@launch
+            }
+            launch(Dispatchers.IO) { runCatching { ragRepo.prewarmWorkspace(imported) } }
+            _statusToast.value = "Đã nhập ${imported.size} tệp từ thư mục workspace"
+        }
+    }
+
     fun openNewChatWithSelectedDocs() {
         val ids = _selectedDocIds.value.toList()
         if (ids.isEmpty()) return
