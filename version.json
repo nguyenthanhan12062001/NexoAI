@@ -3,26 +3,35 @@
   "appId": "com.nexo.officeai",
   "appName": "NexoAI",
   "activeChannel": "stable",
-  "nextVersionCode": 8,
+  "nextVersionCode": 10,
   "stable": {
-    "versionName": "1.3.0",
-    "versionCode": 7,
+    "versionName": "1.3.1",
+    "versionCode": 9,
     "minSupportedVersionCode": 1,
-    "tag": "v1.3.0",
+    "tag": "v1.3.1",
     "releaseDate": "2026-12-08",
     "status": "released",
-    "releaseNotes": "NexoAI v1.3.0: Nâng cấp toàn diện giao diện Material 3 & Trải nghiệm Agent Activity Center, thiết kế lại màn hình Quản lý tài liệu (List/Grid view, phân nhóm thời gian), nâng cấp Office Preview (Zoom bảng Excel, điều hướng slide PowerPoint, điều hướng trang PDF), cài đặt 9 danh mục & tổng quan Bảo mật/Quyền."
+    "releaseNotes": "NexoAI v1.3.1: Khắc phục triệt để lỗi crash ngay khi mở ứng dụng (chia nhỏ cấu trúc AppStrings dưới giới hạn 255 tham số JVM/ART), bổ sung cơ chế phục hồi lỗi DataStore và xử lý an toàn luồng khởi tạo trong MainViewModel."
   },
   "beta": {
-    "versionName": "1.3.0-beta.1",
-    "versionCode": 8,
+    "versionName": "1.3.1-beta.1",
+    "versionCode": 10,
     "minSupportedVersionCode": 1,
-    "tag": "v1.3.0-beta.1",
+    "tag": "v1.3.1-beta.1",
     "releaseDate": "2026-12-08",
     "status": "standby",
-    "releaseNotes": "Nhánh Beta sẵn sàng cho các bản thử nghiệm sau v1.3.0."
+    "releaseNotes": "Nhánh Beta sẵn sàng cho các bản thử nghiệm sau v1.3.1."
   },
   "history": [
+    {
+      "channel": "stable",
+      "versionName": "1.3.1",
+      "versionCode": 9,
+      "minSupportedVersionCode": 1,
+      "tag": "v1.3.1",
+      "releaseDate": "2026-12-08",
+      "releaseNotes": "NexoAI v1.3.1: Khắc phục triệt để lỗi crash ngay khi mở ứng dụng (chia nhỏ cấu trúc AppStrings dưới giới hạn 255 tham số JVM/ART), bổ sung cơ chế phục hồi lỗi DataStore và xử lý an toàn luồng khởi tạo trong MainViewModel."
+    },
     {
       "channel": "stable",
       "versionName": "1.3.0",

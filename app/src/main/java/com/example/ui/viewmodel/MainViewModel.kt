@@ -45,6 +45,7 @@ import com.example.office.XlsxProEngine
 import com.example.ui.i18n.appStringsFor
 import com.example.update.DownloadProgress
 import com.example.update.StableReleaseInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -53,6 +54,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -136,9 +138,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val appUpdater = app.appUpdater
 
     val settings: StateFlow<AppSettings> = settingsRepo.settingsFlow
+        .catch { emit(AppSettings()) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
     val workspaces: StateFlow<List<WorkspaceEntity>> = workspaceRepo.observeWorkspaces()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val activeWorkspace: StateFlow<WorkspaceEntity?> = combine(workspaces, settings) { list, s ->
@@ -147,34 +151,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val documents: StateFlow<List<DocumentEntity>> = activeWorkspace.flatMapLatest { ws ->
         if (ws == null) flowOf(emptyList()) else workspaceRepo.observeDocuments(ws.id)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.catch { emit(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val memories: StateFlow<List<MemoryNoteEntity>> = memoryRepo.observeAllMemories()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val skills: StateFlow<List<SkillEntity>> = skillPluginRepo.observeSkills()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val plugins: StateFlow<List<PluginEntity>> = skillPluginRepo.observePlugins()
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val registeredTools: StateFlow<List<RegisteredTool>> = app.toolRegistry.tools
 
     val workspaceFileVersions: StateFlow<List<FileVersionEntity>> = activeWorkspace.flatMapLatest { ws ->
         if (ws == null) flowOf(emptyList()) else app.fileVersionRepository.observeWorkspaceVersions(ws.id)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.catch { emit(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val workspaceWorkflows: StateFlow<List<WorkflowRunEntity>> = activeWorkspace.flatMapLatest { ws ->
         if (ws == null) flowOf(emptyList()) else app.workflowOrchestrator.observeRuns(ws.id)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.catch { emit(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val recentToolLogs: StateFlow<List<ToolExecutionLogEntity>> = app.database.toolEcosystemDao()
         .observeRecentLogs(limit = 80)
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val sessions: StateFlow<List<ChatSessionEntity>> = activeWorkspace.flatMapLatest { ws ->
         if (ws == null) flowOf(emptyList()) else chatRepo.observeSessions(ws.id)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.catch { emit(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val _activeSessionId = MutableStateFlow<String?>(null)
     val activeSession: StateFlow<ChatSessionEntity?> = combine(_activeSessionId, sessions) { id, list ->
@@ -183,7 +195,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val messages: StateFlow<List<ChatMessageEntity>> = activeSession.flatMapLatest { s ->
         if (s == null) flowOf(emptyList()) else chatRepo.observeMessages(s.id)
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    }.catch { emit(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val attachedDocs: StateFlow<List<DocumentEntity>> = combine(activeSession, documents) { session, docs ->
         if (session == null) emptyList()
@@ -289,22 +302,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
-            runCatching { skillPluginRepo.ensureBuiltInSeeds() }
-            val def = workspaceRepo.ensureDefaultWorkspace()
-            val cur = settingsRepo.getSnapshot()
-            val all = workspaces.value
-            val resolvedWsId = if (all.isNotEmpty() && all.none { it.id == cur.activeWorkspaceId }) {
-                settingsRepo.setActiveWorkspace(def.id)
-                def.id
-            } else {
-                cur.activeWorkspaceId
-            }
-            val syncedDocs = workspaceRepo.syncWorkspaceFiles(resolvedWsId)
-            launch(Dispatchers.IO) { runCatching { ragRepo.prewarmWorkspace(syncedDocs) } }
-            refreshModels(force = false)
+            try {
+                runCatching { skillPluginRepo.ensureBuiltInSeeds() }
+                val def = runCatching { workspaceRepo.ensureDefaultWorkspace() }.getOrNull()
+                val cur = runCatching { settingsRepo.getSnapshot() }.getOrDefault(AppSettings())
+                val all = workspaces.value
+                val resolvedWsId = if (def != null && all.isNotEmpty() && all.none { it.id == cur.activeWorkspaceId }) {
+                    runCatching { settingsRepo.setActiveWorkspace(def.id) }
+                    def.id
+                } else {
+                    cur.activeWorkspaceId
+                }
+                val syncedDocs = runCatching { workspaceRepo.syncWorkspaceFiles(resolvedWsId) }.getOrDefault(emptyList())
+                launch(Dispatchers.IO) { runCatching { ragRepo.prewarmWorkspace(syncedDocs) } }
+                refreshModels(force = false)
 
-            delay(1500)
-            checkForUpdates(manual = false)
+                delay(1500)
+                checkForUpdates(manual = false)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            }
         }
     }
 

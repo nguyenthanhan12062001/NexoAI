@@ -2,8 +2,10 @@ package com.example.data
 
 import android.content.Context
 import android.net.Uri
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -17,7 +19,10 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 
-private val Context.dataStore by preferencesDataStore(name = "nexo_settings")
+private val Context.dataStore by preferencesDataStore(
+    name = "nexo_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
 
 enum class FontScalePreset(val label: String, val multiplier: Float) {
     SMALL("Nhỏ", 0.9f),
