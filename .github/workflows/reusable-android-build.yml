@@ -21,6 +21,11 @@ on:
         required: false
         default: ''
         type: string
+      push_jni_to_repo:
+        description: 'Commit and push built .so binaries into repository jniLibs'
+        required: false
+        default: true
+        type: boolean
     secrets:
       RELEASE_KEYSTORE_BASE64:
         required: false
@@ -45,7 +50,7 @@ on:
         value: ${{ jobs.build.outputs.provenance_path }}
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -122,6 +127,73 @@ jobs:
             -t x86_64 \
             -o ../../app/src/main/jniLibs \
             build --release -p office_oxide_jni
+
+      - name: Push built .so binaries to repository
+        if: inputs.push_jni_to_repo
+        run: |
+          set -euo pipefail
+          TARGET_BRANCH="${{ github.ref_type == 'branch' && github.ref_name || github.event.repository.default_branch }}"
+          if [ -z "$TARGET_BRANCH" ]; then
+            TARGET_BRANCH="main"
+          fi
+
+          SO_COUNT=$(find app/src/main/jniLibs -type f -name "*.so" | wc -l)
+          if [ "$SO_COUNT" -eq 0 ]; then
+            echo "::warning::No .so files produced in app/src/main/jniLibs; skipping push."
+            exit 0
+          fi
+
+          SRC_JNILIBS="$(pwd)/app/src/main/jniLibs"
+          WT_DIR="${{ runner.temp }}/jni-push-worktree"
+          rm -rf "$WT_DIR"
+          git fetch origin "$TARGET_BRANCH"
+          git worktree add --detach "$WT_DIR" "origin/$TARGET_BRANCH"
+          trap 'git worktree remove --force "$WT_DIR" >/dev/null 2>&1 || rm -rf "$WT_DIR"' EXIT
+
+          sync_so_files() {
+            mkdir -p "$WT_DIR/app/src/main/jniLibs"
+            for abi_dir in "$SRC_JNILIBS"/*; do
+              [ -d "$abi_dir" ] || continue
+              abi_name="$(basename "$abi_dir")"
+              mkdir -p "$WT_DIR/app/src/main/jniLibs/$abi_name"
+              cp -f "$abi_dir"/*.so "$WT_DIR/app/src/main/jniLibs/$abi_name/"
+            done
+          }
+
+          sync_so_files
+          cd "$WT_DIR"
+          find app/src/main/jniLibs -type f -name '*.so' -exec git add -f {} +
+
+          if git diff --cached --quiet; then
+            echo "Prebuilt .so binaries on '$TARGET_BRANCH' are already up to date."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(jni): update prebuilt office_oxide_jni .so binaries [skip ci]"
+
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:refs/heads/$TARGET_BRANCH"; then
+              echo "Successfully pushed built .so binaries to branch '$TARGET_BRANCH'."
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Failed to push .so binaries to '$TARGET_BRANCH' after 3 attempts."
+              exit 1
+            fi
+            echo "Push conflict on attempt $attempt; syncing with origin/$TARGET_BRANCH and retrying..."
+            git reset --hard HEAD~1
+            git fetch origin "$TARGET_BRANCH"
+            git reset --hard "origin/$TARGET_BRANCH"
+            sync_so_files
+            find app/src/main/jniLibs -type f -name '*.so' -exec git add -f {} +
+            if git diff --cached --quiet; then
+              echo "Branch '$TARGET_BRANCH' already has identical .so binaries."
+              exit 0
+            fi
+            git commit -m "chore(jni): update prebuilt office_oxide_jni .so binaries [skip ci]"
+          done
 
       - name: Decode Release Keystore (if release build)
         if: inputs.build_type == 'release'

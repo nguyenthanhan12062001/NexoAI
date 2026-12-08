@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "workflowSystemName": "NexoAI CI/CD Lifecycle",
-  "currentWorkflowVersion": "2.0.1",
+  "currentWorkflowVersion": "2.1.0",
   "workflowTagPrefix": "wf-v",
   "appTagNote": "Workflow tags (wf-vX.Y.Z) are strictly separated from application release tags (vX.Y.Z / vX.Y.Z-beta.N).",
   "trackedPaths": [
@@ -36,14 +36,19 @@
     },
     ".github/workflows/reusable-android-build.yml": {
       "role": "reusable-build",
-      "requiredPermissions": ["contents:read"],
+      "requiredPermissions": ["contents:write"],
       "requiredSecrets": [
         "RELEASE_KEYSTORE_BASE64",
         "RELEASE_STORE_PASSWORD",
         "RELEASE_KEY_PASSWORD",
         "RELEASE_KEY_ALIAS"
       ],
-      "description": "Workflow tái sử dụng build Rust office_oxide_jni, biên dịch APK Debug/Release, ký APK bằng 4 secret và xuất build-provenance.json."
+      "description": "Workflow tái sử dụng build Rust office_oxide_jni, tự động push file .so vào app/src/main/jniLibs của repo, biên dịch APK Debug/Release, ký APK bằng 4 secret và xuất build-provenance.json."
+    },
+    ".github/workflows/build-rust-jni.yml": {
+      "role": "jni-prebuilt-sync",
+      "requiredPermissions": ["contents:write"],
+      "description": "Build thư viện native Rust office_oxide_jni (.so) khi code Rust thay đổi hoặc chạy thủ công và push thẳng vào app/src/main/jniLibs của repo."
     },
     ".github/workflows/release-stable.yml": {
       "role": "release-stable",
@@ -82,6 +87,13 @@
       "date": "2026-12-08",
       "changeType": "patch",
       "summary": "Sửa lỗi job publish trong release-stable.yml và release-beta.yml khi chạy gh release create không có .git bằng --repo, --target và --notes-file an toàn."
+    },
+    {
+      "workflowVersion": "2.1.0",
+      "tag": "wf-v2.1.0",
+      "date": "2026-12-08",
+      "changeType": "minor",
+      "summary": "Tự động commit và push các file .so (office_oxide_jni) vào app/src/main/jniLibs trên repo ngay sau khi build Rust, đồng thời bổ sung workflow build-rust-jni.yml để build/push .so độc lập."
     }
   ]
 }
