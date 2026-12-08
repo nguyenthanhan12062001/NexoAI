@@ -30,6 +30,10 @@ class OfficePathAndWorkspaceTest {
         val resolvedAbs = ValidationEngine.resolveSandboxedPath(workspaceDir, absInside.absolutePath)
         assertEquals(absInside.canonicalFile, resolvedAbs.canonicalFile)
 
+        // 5. Quoted filename sanitization
+        val resolvedQuoted = ValidationEngine.resolveSandboxedPath(workspaceDir, "\"QuanLyKho_TapHoa.xlsx\"")
+        assertEquals(File(workspaceDir, "QuanLyKho_TapHoa.xlsx").canonicalFile, resolvedQuoted.canonicalFile)
+
         // 4. Sandbox escape attempt should throw SecurityException
         assertThrows(SecurityException::class.java) {
             ValidationEngine.resolveSandboxedPath(workspaceDir, "../outside.txt")

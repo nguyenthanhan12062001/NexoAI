@@ -28,7 +28,7 @@ object ValidationEngine {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun resolveSandboxedPath(workspaceDir: File, rawPath: String): File {
-        val clean = rawPath.trim()
+        val clean = rawPath.trim().removeSurrounding("\"").removeSurrounding("'").replace("\\\"", "\"").replace("\\'", "'").trim()
         if (clean.isBlank()) throw SecurityException("Empty file path is not allowed")
         workspaceDir.mkdirs()
         val base = workspaceDir.absoluteFile.normalize()
