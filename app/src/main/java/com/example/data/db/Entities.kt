@@ -177,3 +177,121 @@ data class PluginEntity(
     val updatedAt: Long = System.currentTimeMillis(),
 )
 
+@Entity(tableName = "tool_configs")
+data class ToolConfigEntity(
+    @PrimaryKey val toolId: String,
+    val isEnabled: Boolean = true,
+    val lastStatus: String = "READY",
+    val lastError: String? = null,
+    val lastRunAt: Long = 0L,
+    val runCount: Int = 0,
+)
+
+@Entity(
+    tableName = "file_versions",
+    indices = [Index("workspaceId"), Index("fileName")],
+)
+data class FileVersionEntity(
+    @PrimaryKey val id: String,
+    val workspaceId: String,
+    val fileName: String,
+    val versionNumber: Int,
+    val backupRelPath: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val operation: String,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "tool_execution_logs",
+    indices = [Index("sessionId"), Index("toolId"), Index("createdAt")],
+)
+data class ToolExecutionLogEntity(
+    @PrimaryKey val executionId: String,
+    val sessionId: String = "",
+    val workspaceId: String = "",
+    val toolId: String,
+    val category: String,
+    val status: String, // COMPLETED | FAILED | WAITING_FOR_APPROVAL | CANCELLED
+    val durationMs: Long = 0L,
+    val inputSummary: String = "",
+    val outputSummary: String = "",
+    val errorMessage: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "workflow_runs",
+    indices = [Index("workspaceId"), Index("sessionId"), Index("status")],
+)
+data class WorkflowRunEntity(
+    @PrimaryKey val runId: String,
+    val workspaceId: String,
+    val sessionId: String = "",
+    val goal: String,
+    val status: String, // PENDING | RUNNING | COMPLETED | FAILED | CANCELLED | RETRYING | WAITING_FOR_APPROVAL
+    val currentStepId: String? = null,
+    val errorSummary: String? = null,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "workflow_tasks",
+    foreignKeys = [
+        ForeignKey(
+            entity = WorkflowRunEntity::class,
+            parentColumns = ["runId"],
+            childColumns = ["runId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [Index("runId")],
+)
+data class WorkflowTaskEntity(
+    @PrimaryKey val id: String,
+    val runId: String,
+    val taskId: String,
+    val orderIndex: Int = 0,
+    val title: String,
+    val toolId: String = "",
+    val argsJson: String = "{}",
+    val dependsOnJson: String = "[]",
+    val status: String = "PENDING",
+    val retryCount: Int = 0,
+    val maxRetries: Int = 1,
+    val outputText: String = "",
+    val errorMessage: String? = null,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "saved_pipelines",
+    indices = [Index("workspaceId"), Index("name")],
+)
+data class SavedPipelineEntity(
+    @PrimaryKey val id: String,
+    val workspaceId: String,
+    val name: String,
+    val description: String = "",
+    val kind: String = "data_transform", // data_transform | automation
+    val stepsJson: String = "[]",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Entity(
+    tableName = "local_datasets",
+    indices = [Index("workspaceId"), Index("tableName")],
+)
+data class LocalDatasetEntity(
+    @PrimaryKey val id: String,
+    val workspaceId: String,
+    val tableName: String,
+    val sourceFile: String = "",
+    val columnsJson: String = "[]",
+    val rowsJson: String = "[]",
+    val rowCount: Int = 0,
+    val updatedAt: Long = System.currentTimeMillis(),
+)

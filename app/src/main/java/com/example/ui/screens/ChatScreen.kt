@@ -76,6 +76,7 @@ import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Workspaces
@@ -203,6 +204,8 @@ fun ChatScreen(
     activeSkillsPluginsCount: Int = 0,
     onOpenSkillsPlugins: () -> Unit = {},
     onOpenScanPdf: () -> Unit = {},
+    hasActiveAgentActivity: Boolean = false,
+    onOpenAgentActivity: () -> Unit = {},
     onGetSavedScrollState: (String) -> ChatScrollState? = { null },
     onSaveScrollState: (String, Int, Int, Boolean) -> Unit = { _, _, _, _ -> },
     onDrawerOpenChanged: (Boolean) -> Unit = {},
@@ -474,12 +477,12 @@ fun ChatScreen(
                 .padding(bottom = if (isImeVisible) 0.dp else bottomNavInsetPadding.calculateBottomPadding())
                 .imePadding(),
         ) {
-            // Top App Bar
+            // Streamlined Top Header
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
             ) {
                 IconButton(
                     onClick = { scope.launch { drawerState.open() } },
@@ -492,44 +495,63 @@ fun ChatScreen(
                     )
                 }
 
-                NexoLogoIcon(size = 30.dp)
+                NexoLogoIcon(size = 28.dp)
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "NexoAI",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = colors.textPrimary,
-                    fontWeight = FontWeight.Bold,
-                )
-                Spacer(Modifier.width(8.dp))
-
-                // Model Selector Pill (hot-swap mid conversation)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .weight(1f)
-                        .onGloballyPositioned { onModelPillPositioned(it.boundsInRoot()) }
-                        .clip(CircleShape)
-                        .background(colors.surfaceElevated)
-                        .border(1.dp, colors.border, CircleShape)
-                        .clickable(onClick = onOpenModelPicker)
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                        .testTag("model_selector_pill"),
-                ) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = activeModelId.substringAfterLast("/"),
-                        style = MaterialTheme.typography.labelMedium,
+                        text = activeSession?.title?.takeIf { it.isNotBlank() } ?: "NexoAI",
+                        style = MaterialTheme.typography.titleMedium,
                         color = colors.textPrimary,
+                        fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
                     )
-                    Spacer(Modifier.width(2.dp))
-                    Icon(
-                        imageVector = Icons.Rounded.KeyboardArrowDown,
-                        contentDescription = strings.defaultModel,
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(16.dp),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .onGloballyPositioned { onModelPillPositioned(it.boundsInRoot()) }
+                            .clip(CircleShape)
+                            .clickable(onClick = onOpenModelPicker)
+                            .padding(vertical = 1.dp)
+                            .testTag("model_selector_pill"),
+                    ) {
+                        Text(
+                            text = activeModelId.substringAfterLast("/"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.accentSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                            contentDescription = strings.defaultModel,
+                            tint = colors.accentSecondary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+
+                Box(contentAlignment = Alignment.TopEnd) {
+                    IconButton(
+                        onClick = onOpenAgentActivity,
+                        modifier = Modifier.testTag("chat_agent_activity_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AccountTree,
+                            contentDescription = strings.agentActivityTitle,
+                            tint = if (streamState.isRunning || hasActiveAgentActivity) colors.accentSecondary else colors.textSecondary,
+                        )
+                    }
+                    if (streamState.isRunning || hasActiveAgentActivity) {
+                        Box(
+                            modifier = Modifier
+                                .padding(top = 10.dp, end = 10.dp)
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(NexoSuccess),
+                        )
+                    }
                 }
 
                 IconButton(
@@ -751,21 +773,27 @@ fun ChatScreen(
                             .fillMaxSize()
                             .padding(horizontal = 24.dp),
                     ) {
-                        NexoLogoIcon(size = 82.dp)
-                        Spacer(Modifier.height(18.dp))
-                        Text(
-                            text = strings.chatGreetingTitle,
-                            style = MaterialTheme.typography.headlineMedium,
-                            color = colors.textPrimary,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = strings.chatGreetingSubtitle,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = colors.textSecondary,
-                            textAlign = TextAlign.Center,
-                        )
-                        Spacer(Modifier.height(24.dp))
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.widthIn(max = 520.dp),
+                        ) {
+                            NexoLogoIcon(size = 76.dp)
+                            Spacer(Modifier.height(16.dp))
+                            Text(
+                                text = strings.chatGreetingTitle,
+                                style = MaterialTheme.typography.headlineMedium,
+                                color = colors.textPrimary,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = strings.chatGreetingSubtitle,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = colors.textSecondary,
+                                textAlign = TextAlign.Center,
+                            )
+                            Spacer(Modifier.height(22.dp))
+                        }
 
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
@@ -812,8 +840,8 @@ fun ChatScreen(
                 } else {
                     LazyColumn(
                         state = listState,
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         itemsIndexed(messages, key = { _, m -> m.id }) { idx, msg ->
@@ -949,14 +977,14 @@ fun ChatScreen(
                                         }
                                         if (msg.content.isNotBlank()) {
                                             Surface(
-                                                shape = RoundedCornerShape(16.dp),
-                                                color = if (msg.isError) NexoDanger.copy(alpha = 0.12f) else colors.surface,
+                                                shape = RoundedCornerShape(18.dp),
+                                                color = if (msg.isError) NexoDanger.copy(alpha = 0.12f) else colors.card,
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .border(
                                                         1.dp,
-                                                        if (msg.isError) NexoDanger.copy(alpha = 0.5f) else colors.border,
-                                                        RoundedCornerShape(16.dp),
+                                                        if (msg.isError) NexoDanger.copy(alpha = 0.5f) else colors.border.copy(alpha = 0.65f),
+                                                        RoundedCornerShape(18.dp),
                                                     ),
                                             ) {
                                                 Column(modifier = Modifier.padding(14.dp)) {
@@ -1147,11 +1175,11 @@ fun ChatScreen(
                                     }
                                     if (streamState.liveContent.isNotBlank()) {
                                         Surface(
-                                            shape = RoundedCornerShape(16.dp),
-                                            color = colors.surface,
+                                            shape = RoundedCornerShape(18.dp),
+                                            color = colors.card,
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .border(1.dp, colors.border, RoundedCornerShape(16.dp)),
+                                                .border(1.dp, colors.border.copy(alpha = 0.65f), RoundedCornerShape(18.dp)),
                                         ) {
                                             Box(modifier = Modifier.padding(14.dp)) {
                                                 MarkdownText(markdown = streamState.liveContent)

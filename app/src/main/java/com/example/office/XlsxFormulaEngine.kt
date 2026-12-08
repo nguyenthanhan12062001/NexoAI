@@ -27,6 +27,7 @@ data class XlsxAuditReport(
     val totalFormulas: Int,
     val recalculatedCount: Int,
     val issues: List<String>,
+    val unsupportedFunctions: Set<String> = emptySet(),
 )
 
 object XlsxFormulaEngine {
@@ -34,15 +35,20 @@ object XlsxFormulaEngine {
     private val SUPPORTED_FUNCTIONS = setOf(
         "SUM", "AVERAGE", "AVG", "MIN", "MAX", "MEDIAN", "LARGE", "SMALL", "RANK",
         "COUNT", "COUNTA", "COUNTBLANK", "SUMPRODUCT",
-        "ROUND", "ROUNDUP", "ROUNDDOWN", "INT", "ABS", "MOD", "SQRT",
+        "STDEV", "STDEV.S", "VAR", "VAR.S",
+        "ROUND", "ROUNDUP", "ROUNDDOWN", "INT", "ABS", "MOD", "SQRT", "POWER", "CEILING", "FLOOR",
+        "PMT",
         "IF", "IFS", "IFERROR", "IFNA", "AND", "OR", "NOT",
-        "ISBLANK", "ISNUMBER", "ISTEXT",
-        "SUMIF", "SUMIFS", "COUNTIF", "COUNTIFS", "AVERAGEIF",
+        "ISBLANK", "ISNUMBER", "ISTEXT", "ISERR", "ISERROR", "ISLOGICAL", "NA",
+        "SUMIF", "SUMIFS", "COUNTIF", "COUNTIFS", "AVERAGEIF", "AVERAGEIFS", "MAXIFS", "MINIFS",
         "VLOOKUP", "HLOOKUP", "XLOOKUP", "INDEX", "MATCH",
         "LEN", "TRIM", "UPPER", "LOWER", "PROPER", "LEFT", "RIGHT", "MID",
+        "FIND", "SEARCH", "REPLACE", "REPT", "EXACT",
         "SUBSTITUTE", "TEXTJOIN", "CONCAT", "CONCATENATE",
-        "TODAY", "NOW", "YEAR", "MONTH", "DAY", "EDATE", "EOMONTH", "TEXT", "VALUE",
+        "TODAY", "NOW", "DATE", "YEAR", "MONTH", "DAY", "EDATE", "EOMONTH", "TEXT", "VALUE",
     )
+
+    fun getSupportedFunctions(): Set<String> = SUPPORTED_FUNCTIONS
 
     private sealed class EvalVal {
         data class Num(val v: Double) : EvalVal()
@@ -57,11 +63,22 @@ object XlsxFormulaEngine {
         val literal: EvalVal = EvalVal.Empty,
     )
 
+    fun evaluateCell(file: File, sheetSelector: String, cellRef: String): String {
+        val reportContext = evaluateWorkbookInternal(file, recalculate = false)
+        val sheets = KotlinOoxmlEngine.listXlsxSheets(file)
+        val idx = sheetSelector.toIntOrNull()
+        val sheet = sheets.firstOrNull { (idx != null && it.index == idx) || it.name.equals(sheetSelector, true) }
+            ?: throw IllegalArgumentException("Sheet not found: $sheetSelector")
+        val rc = parseCellRef(cellRef) ?: throw IllegalArgumentException("Invalid cell reference: $cellRef")
+        return asString(reportContext.evalCell(sheet.name, rc.first, rc.second))
+    }
+
     fun auditWorkbook(file: File, recalculate: Boolean = true): XlsxAuditReport {
         val entries = readZip(file)
         val sheets = KotlinOoxmlEngine.listXlsxSheets(file)
         if (sheets.isEmpty()) return XlsxAuditReport(0, 0, listOf("Workbook has no sheets."))
         val sharedStrings = loadSharedStrings(entries)
+        val definedNames = loadDefinedNames(entries)
 
         val docsBySheet = LinkedHashMap<String, Document>()
         val sheetDataMap = LinkedHashMap<String, MutableMap<Pair<Int, Int>, RawCell>>()
@@ -86,6 +103,7 @@ object XlsxFormulaEngine {
         }
 
         val issues = mutableListOf<String>()
+        val unsupported = linkedSetOf<String>()
         var totalFormulas = 0
         var recalcCount = 0
         val cache = LinkedHashMap<Triple<String, Int, Int>, EvalVal>()
@@ -102,7 +120,7 @@ object XlsxFormulaEngine {
             val result = if (cell == null) {
                 EvalVal.Empty
             } else if (cell.formula != null) {
-                evalExpr(cell.formula, sheetName, ::resolveSheetName, ::evalCell, sheetDataMap)
+                evalExpr(cell.formula, sheetName, ::resolveSheetName, ::evalCell, sheetDataMap, definedNames, unsupported)
             } else {
                 cell.literal
             }
@@ -132,24 +150,90 @@ object XlsxFormulaEngine {
                     continue
                 }
 
-                val evaluated = evalCell(sheet.name, rc.first, rc.second)
+                val localUnsupported = linkedSetOf<String>()
+                val evaluated = evalExpr(
+                    formula = formula,
+                    currentSheet = sheet.name,
+                    resolveSheet = ::resolveSheetName,
+                    evalCell = ::evalCell,
+                    sheetDataMap = sheetDataMap,
+                    definedNames = definedNames,
+                    unsupportedSink = localUnsupported,
+                )
+                cache[Triple(sheet.name, rc.first, rc.second)] = evaluated
+                unsupported.addAll(localUnsupported)
+
                 if (evaluated is EvalVal.Err) {
-                    issues.add("${sheet.name}!$ref ('=$formula') -> ${evaluated.code}")
+                    val extra = if (localUnsupported.isNotEmpty()) {
+                        " (Unsupported function: ${localUnsupported.joinToString()})"
+                    } else {
+                        ""
+                    }
+                    issues.add("${sheet.name}!$ref ('=$formula') -> ${evaluated.code}$extra")
                 }
-                if (recalculate && evaluated !is EvalVal.Err && evaluated !is EvalVal.Empty) {
+                if (recalculate && evaluated !is EvalVal.Empty) {
                     writeCachedValue(doc, ns, c, evaluated)
                     sheetModified = true
-                    recalcCount++
+                    if (evaluated !is EvalVal.Err) recalcCount++
                 }
             }
             if (sheetModified) {
                 entries[sheet.path] = serializeXml(doc)
             }
         }
-        if (recalculate && recalcCount > 0) {
+        if (recalculate && docsBySheet.isNotEmpty() && totalFormulas > 0) {
             writeZip(file, entries)
         }
-        return XlsxAuditReport(totalFormulas, recalcCount, issues)
+        return XlsxAuditReport(totalFormulas, recalcCount, issues, unsupported)
+    }
+
+    private class WorkbookEvalHandle(
+        val evalCell: (String, Int, Int) -> EvalVal,
+    )
+
+    private fun evaluateWorkbookInternal(file: File, recalculate: Boolean): WorkbookEvalHandle {
+        val entries = readZip(file)
+        val sheets = KotlinOoxmlEngine.listXlsxSheets(file)
+        val sharedStrings = loadSharedStrings(entries)
+        val definedNames = loadDefinedNames(entries)
+        val sheetDataMap = LinkedHashMap<String, MutableMap<Pair<Int, Int>, RawCell>>()
+        val sheetNamesExact = sheets.map { it.name }
+
+        for (sheet in sheets) {
+            val bytes = entries[sheet.path] ?: continue
+            val doc = parseXml(bytes)
+            val cellsMap = LinkedHashMap<Pair<Int, Int>, RawCell>()
+            val cNodes = doc.getElementsByTagNameNS("*", "c")
+            for (i in 0 until cNodes.length) {
+                val c = cNodes.item(i) as? Element ?: continue
+                val rc = parseCellRef(c.getAttribute("r")) ?: continue
+                val fText = c.getElementsByTagNameNS("*", "f").item(0)?.textContent?.trim()?.takeIf { it.isNotEmpty() }
+                cellsMap[rc] = RawCell(formula = fText, literal = readLiteral(c, sharedStrings))
+            }
+            sheetDataMap[sheet.name] = cellsMap
+        }
+        val cache = LinkedHashMap<Triple<String, Int, Int>, EvalVal>()
+        val visiting = LinkedHashSet<Triple<String, Int, Int>>()
+        fun resolveSheetName(raw: String): String? =
+            sheetNamesExact.firstOrNull { it.equals(raw.trim().trim('\''), ignoreCase = true) }
+
+        fun evalCellFn(sheetName: String, row: Int, col: Int): EvalVal {
+            val key = Triple(sheetName, row, col)
+            cache[key]?.let { return it }
+            if (!visiting.add(key)) return EvalVal.Err("#CIRC!")
+            val cell = sheetDataMap[sheetName]?.get(row to col)
+            val result = when {
+                cell == null -> EvalVal.Empty
+                cell.formula != null -> evalExpr(
+                    cell.formula, sheetName, ::resolveSheetName, ::evalCellFn, sheetDataMap, definedNames, null,
+                )
+                else -> cell.literal
+            }
+            visiting.remove(key)
+            cache[key] = result
+            return result
+        }
+        return WorkbookEvalHandle(::evalCellFn)
     }
 
     private fun writeCachedValue(doc: Document, ns: String, c: Element, valObj: EvalVal) {
@@ -173,7 +257,11 @@ object XlsxFormulaEngine {
                 c.setAttribute("t", "str")
                 vEl.textContent = valObj.v
             }
-            else -> return
+            is EvalVal.Err -> {
+                c.setAttribute("t", "e")
+                vEl.textContent = valObj.code
+            }
+            EvalVal.Empty -> return
         }
         c.appendChild(vEl)
     }
@@ -198,6 +286,8 @@ object XlsxFormulaEngine {
         private val resolveSheet: (String) -> String?,
         private val evalCell: (String, Int, Int) -> EvalVal,
         private val sheetDataMap: Map<String, Map<Pair<Int, Int>, RawCell>>,
+        private val definedNames: Map<String, String> = emptyMap(),
+        private val unsupportedSink: MutableSet<String>? = null,
     ) {
         private var pos = 0
 
@@ -380,8 +470,15 @@ object XlsxFormulaEngine {
             return expr.substring(start, pos)
         }
 
+        private fun resolveDefinedNameTarget(token: String): String? {
+            val clean = token.trim().uppercase(Locale.US)
+            return definedNames[clean]
+        }
+
         private fun resolveCellSingle(token: String): EvalVal {
-            val (sheet, ref) = splitSheetRef(token)
+            val named = resolveDefinedNameTarget(token)
+            val resolvedToken = named ?: token
+            val (sheet, ref) = splitSheetRef(resolvedToken)
             val resolvedSheet = if (sheet != null) resolveSheet(sheet) ?: return EvalVal.Err("#REF!") else currentSheet
             val rc = parseCellRef(ref) ?: return EvalVal.Err("#NAME?")
             return evalCell(resolvedSheet, rc.first, rc.second)
@@ -396,7 +493,8 @@ object XlsxFormulaEngine {
         )
 
         private fun resolveRangeRect(argExpr: String): RangeRect? {
-            val clean = argExpr.trim()
+            val trimmed = argExpr.trim()
+            val clean = resolveDefinedNameTarget(trimmed) ?: trimmed
             val (sheetPart, rangePart) = splitSheetRef(clean)
             val targetSheet = if (sheetPart != null) resolveSheet(sheetPart) ?: return null else currentSheet
             val parts = rangePart.split(':', limit = 2)
@@ -406,17 +504,18 @@ object XlsxFormulaEngine {
                 sheetName = targetSheet,
                 r1 = minOf(start.first, end.first),
                 c1 = minOf(start.second, end.second),
-                r2 = maxOf(start.first, end.first).coerceAtMost(minOf(start.first, end.first) + 500),
-                c2 = maxOf(start.second, end.second).coerceAtMost(minOf(start.second, end.second) + 60),
+                r2 = maxOf(start.first, end.first).coerceAtMost(minOf(start.first, end.first) + 2000),
+                c2 = maxOf(start.second, end.second).coerceAtMost(minOf(start.second, end.second) + 100),
             )
         }
 
         private fun resolveRangeValues(argExpr: String): List<EvalVal> {
-            val clean = argExpr.trim()
+            val trimmed = argExpr.trim()
+            val clean = resolveDefinedNameTarget(trimmed) ?: trimmed
             if (!clean.contains(':')) {
                 val rect = resolveRangeRect(clean)
                 if (rect != null) return listOf(evalCell(rect.sheetName, rect.r1, rect.c1))
-                val v = Parser(clean, currentSheet, resolveSheet, evalCell, sheetDataMap).parse()
+                val v = Parser(clean, currentSheet, resolveSheet, evalCell, sheetDataMap, definedNames, unsupportedSink).parse()
                 return listOf(v)
             }
             val rect = resolveRangeRect(clean) ?: return listOf(EvalVal.Err("#REF!"))
@@ -462,16 +561,42 @@ object XlsxFormulaEngine {
         }
 
         private fun evalArg(raw: String): EvalVal =
-            Parser(raw, currentSheet, resolveSheet, evalCell, sheetDataMap).parse()
+            Parser(raw, currentSheet, resolveSheet, evalCell, sheetDataMap, definedNames, unsupportedSink).parse()
+
+        private fun valuesEqual(a: EvalVal, b: EvalVal): Boolean {
+            if (a is EvalVal.Err || b is EvalVal.Err) return false
+            val an = asNum(a)
+            val bn = asNum(b)
+            if (an != null && bn != null && a !is EvalVal.Empty && b !is EvalVal.Empty) {
+                return abs(an - bn) < 1e-9
+            }
+            return asString(a).equals(asString(b), ignoreCase = true)
+        }
 
         private fun evalFunctionCall(fn: String): EvalVal {
             val rawArgs = splitRawArgs()
-            if (fn !in SUPPORTED_FUNCTIONS) return EvalVal.Err("#NAME?")
+            if (fn !in SUPPORTED_FUNCTIONS) {
+                unsupportedSink?.add(fn)
+                return EvalVal.Err("#NAME?")
+            }
 
             return when (fn) {
                 "TODAY" -> EvalVal.Str(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()))
                 "NOW" -> EvalVal.Str(SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date()))
-                "SUM", "AVERAGE", "AVG", "MIN", "MAX", "COUNT", "COUNTA", "COUNTBLANK" -> {
+                "NA" -> EvalVal.Err("#N/A")
+                "DATE" -> {
+                    if (rawArgs.size < 3) return EvalVal.Err("#VALUE!")
+                    val y = (asNum(evalArg(rawArgs[0])) ?: return EvalVal.Err("#VALUE!")).toInt()
+                    val m = (asNum(evalArg(rawArgs[1])) ?: return EvalVal.Err("#VALUE!")).toInt()
+                    val d = (asNum(evalArg(rawArgs[2])) ?: return EvalVal.Err("#VALUE!")).toInt()
+                    val cal = java.util.Calendar.getInstance(Locale.US).apply {
+                        clear()
+                        set(y, m - 1, d)
+                    }
+                    EvalVal.Str(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cal.time))
+                }
+                "SUM", "AVERAGE", "AVG", "MIN", "MAX", "COUNT", "COUNTA", "COUNTBLANK",
+                "STDEV", "STDEV.S", "VAR", "VAR.S" -> {
                     val vals = rawArgs.flatMap { resolveRangeValues(it) }
                     vals.firstOrNull { it is EvalVal.Err }?.let { return it }
                     when (fn) {
@@ -484,11 +609,23 @@ object XlsxFormulaEngine {
                         "MAX" -> EvalVal.Num(vals.mapNotNull { (it as? EvalVal.Num)?.v }.maxOrNull() ?: 0.0)
                         "COUNT" -> EvalVal.Num(vals.count { it is EvalVal.Num }.toDouble())
                         "COUNTA" -> EvalVal.Num(vals.count { it !is EvalVal.Empty && asString(it).isNotEmpty() }.toDouble())
-                        else -> EvalVal.Num(vals.count { it is EvalVal.Empty || asString(it).isEmpty() }.toDouble())
+                        "COUNTBLANK" -> EvalVal.Num(vals.count { it is EvalVal.Empty || asString(it).isEmpty() }.toDouble())
+                        else -> {
+                            val nums = vals.mapNotNull { (it as? EvalVal.Num)?.v }
+                            if (nums.size < 2) return EvalVal.Err("#DIV/0!")
+                            val mean = nums.average()
+                            val variance = nums.sumOf { (it - mean) * (it - mean) } / (nums.size - 1)
+                            EvalVal.Num(if (fn.startsWith("VAR")) variance else sqrt(variance))
+                        }
                     }
                 }
-                "ROUND", "ROUNDUP", "ROUNDDOWN" -> {
+                "ROUND", "ROUNDUP", "ROUNDDOWN", "CEILING", "FLOOR" -> {
                     val v = asNum(evalArg(rawArgs.getOrNull(0) ?: return EvalVal.Err("#VALUE!"))) ?: return EvalVal.Err("#VALUE!")
+                    if (fn == "CEILING" || fn == "FLOOR") {
+                        val sig = asNum(rawArgs.getOrNull(1)?.let(::evalArg) ?: EvalVal.Num(1.0)) ?: return EvalVal.Err("#VALUE!")
+                        if (sig == 0.0) return EvalVal.Num(0.0)
+                        return EvalVal.Num(if (fn == "CEILING") ceil(v / sig) * sig else floor(v / sig) * sig)
+                    }
                     val digits = (asNum(rawArgs.getOrNull(1)?.let(::evalArg) ?: EvalVal.Num(0.0)) ?: 0.0).toInt().coerceIn(-6, 10)
                     val factor = 10.0.pow(digits)
                     val r = when (fn) {
@@ -503,6 +640,26 @@ object XlsxFormulaEngine {
                 "SQRT" -> {
                     val v = asNum(evalArg(rawArgs.getOrNull(0) ?: "0")) ?: return EvalVal.Err("#VALUE!")
                     if (v < 0) EvalVal.Err("#NUM!") else EvalVal.Num(sqrt(v))
+                }
+                "POWER" -> {
+                    val a = asNum(evalArg(rawArgs.getOrNull(0) ?: return EvalVal.Err("#VALUE!"))) ?: return EvalVal.Err("#VALUE!")
+                    val b = asNum(evalArg(rawArgs.getOrNull(1) ?: return EvalVal.Err("#VALUE!"))) ?: return EvalVal.Err("#VALUE!")
+                    val p = a.pow(b)
+                    if (p.isNaN() || p.isInfinite()) EvalVal.Err("#NUM!") else EvalVal.Num(p)
+                }
+                "PMT" -> {
+                    if (rawArgs.size < 3) return EvalVal.Err("#VALUE!")
+                    val rate = asNum(evalArg(rawArgs[0])) ?: return EvalVal.Err("#VALUE!")
+                    val nper = asNum(evalArg(rawArgs[1])) ?: return EvalVal.Err("#VALUE!")
+                    val pv = asNum(evalArg(rawArgs[2])) ?: return EvalVal.Err("#VALUE!")
+                    if (nper == 0.0) return EvalVal.Err("#NUM!")
+                    val pmt = if (abs(rate) < 1e-12) {
+                        -pv / nper
+                    } else {
+                        val pvif = (1.0 + rate).pow(nper)
+                        -rate * pv * pvif / (pvif - 1.0)
+                    }
+                    EvalVal.Num(pmt)
                 }
                 "MOD" -> {
                     val a = asNum(evalArg(rawArgs.getOrNull(0) ?: "0")) ?: return EvalVal.Err("#VALUE!")
@@ -548,11 +705,12 @@ object XlsxFormulaEngine {
                         }
                     }
                 }
-                "SUMIFS", "COUNTIFS" -> {
-                    if (fn == "SUMIFS" && rawArgs.size < 3) return EvalVal.Err("#VALUE!")
-                    if (fn == "COUNTIFS" && rawArgs.size < 2) return EvalVal.Err("#VALUE!")
-                    val sumRange = if (fn == "SUMIFS") resolveRangeValues(rawArgs[0]) else emptyList()
-                    val pairStart = if (fn == "SUMIFS") 1 else 0
+                "SUMIFS", "COUNTIFS", "AVERAGEIFS", "MAXIFS", "MINIFS" -> {
+                    val needsTargetRange = fn != "COUNTIFS"
+                    if (needsTargetRange && rawArgs.size < 3) return EvalVal.Err("#VALUE!")
+                    if (!needsTargetRange && rawArgs.size < 2) return EvalVal.Err("#VALUE!")
+                    val targetRange = if (needsTargetRange) resolveRangeValues(rawArgs[0]) else emptyList()
+                    val pairStart = if (needsTargetRange) 1 else 0
                     val pairs = mutableListOf<Pair<List<EvalVal>, String>>()
                     var i = pairStart
                     while (i + 1 < rawArgs.size) {
@@ -560,30 +718,38 @@ object XlsxFormulaEngine {
                         i += 2
                     }
                     val len = pairs.firstOrNull()?.first?.size ?: 0
-                    var total = 0.0
+                    val matchedNums = mutableListOf<Double>()
                     var count = 0
                     for (idx in 0 until len) {
                         if (pairs.all { (range, crit) -> idx < range.size && matchesCriteria(range[idx], crit) }) {
                             count++
-                            if (fn == "SUMIFS") {
-                                total += (sumRange.getOrNull(idx) as? EvalVal.Num)?.v ?: 0.0
+                            if (needsTargetRange) {
+                                (targetRange.getOrNull(idx) as? EvalVal.Num)?.v?.let { matchedNums.add(it) }
                             }
                         }
                     }
-                    EvalVal.Num(if (fn == "SUMIFS") total else count.toDouble())
+                    when (fn) {
+                        "COUNTIFS" -> EvalVal.Num(count.toDouble())
+                        "SUMIFS" -> EvalVal.Num(matchedNums.sum())
+                        "AVERAGEIFS" -> if (matchedNums.isEmpty()) EvalVal.Err("#DIV/0!") else EvalVal.Num(matchedNums.average())
+                        "MAXIFS" -> EvalVal.Num(matchedNums.maxOrNull() ?: 0.0)
+                        else -> EvalVal.Num(matchedNums.minOrNull() ?: 0.0)
+                    }
                 }
                 "VLOOKUP" -> {
                     if (rawArgs.size < 3) return EvalVal.Err("#VALUE!")
                     val lookup = evalArg(rawArgs[0])
+                    if (lookup is EvalVal.Err) return lookup
                     val colIdx = (asNum(evalArg(rawArgs[2])) ?: 1.0).toInt()
-                    val exactMatch = rawArgs.getOrNull(3)?.let { asBool(evalArg(it)) } ?: true
+                    // Excel: 4th arg range_lookup defaults to TRUE (approximate); FALSE = exact match
+                    val rangeLookup = rawArgs.getOrNull(3)?.let { asBool(evalArg(it)) } ?: true
+                    val exactMatch = !rangeLookup
                     val rect = resolveRangeRect(rawArgs[1]) ?: return EvalVal.Err("#REF!")
                     val targetCol = rect.c1 + colIdx - 1
                     if (targetCol < rect.c1 || targetCol > rect.c2) return EvalVal.Err("#REF!")
-                    val needleStr = asString(lookup)
                     for (r in rect.r1..rect.r2) {
                         val candidate = evalCell(rect.sheetName, r, rect.c1)
-                        if (asString(candidate).equals(needleStr, ignoreCase = true)) {
+                        if (valuesEqual(candidate, lookup)) {
                             return evalCell(rect.sheetName, r, targetCol)
                         }
                     }
@@ -593,7 +759,7 @@ object XlsxFormulaEngine {
                         for (r in rect.r1..rect.r2) {
                             val cand = evalCell(rect.sheetName, r, rect.c1)
                             val cNum = asNum(cand)
-                            if (needleNum != null && cNum != null && cNum <= needleNum) {
+                            if (needleNum != null && cNum != null && cand !is EvalVal.Empty && cNum <= needleNum) {
                                 bestRow = r
                             }
                         }
@@ -604,33 +770,46 @@ object XlsxFormulaEngine {
                 "HLOOKUP" -> {
                     if (rawArgs.size < 3) return EvalVal.Err("#VALUE!")
                     val lookup = evalArg(rawArgs[0])
+                    if (lookup is EvalVal.Err) return lookup
                     val rowIdx = (asNum(evalArg(rawArgs[2])) ?: 1.0).toInt()
+                    val rangeLookup = rawArgs.getOrNull(3)?.let { asBool(evalArg(it)) } ?: true
                     val rect = resolveRangeRect(rawArgs[1]) ?: return EvalVal.Err("#REF!")
                     val targetRow = rect.r1 + rowIdx - 1
                     if (targetRow < rect.r1 || targetRow > rect.r2) return EvalVal.Err("#REF!")
-                    val needleStr = asString(lookup)
                     for (c in rect.c1..rect.c2) {
                         val candidate = evalCell(rect.sheetName, rect.r1, c)
-                        if (asString(candidate).equals(needleStr, ignoreCase = true)) {
+                        if (valuesEqual(candidate, lookup)) {
                             return evalCell(rect.sheetName, targetRow, c)
                         }
+                    }
+                    if (rangeLookup) {
+                        val needleNum = asNum(lookup)
+                        var bestCol: Int? = null
+                        for (c in rect.c1..rect.c2) {
+                            val cand = evalCell(rect.sheetName, rect.r1, c)
+                            val cNum = asNum(cand)
+                            if (needleNum != null && cNum != null && cand !is EvalVal.Empty && cNum <= needleNum) {
+                                bestCol = c
+                            }
+                        }
+                        if (bestCol != null) return evalCell(rect.sheetName, targetRow, bestCol)
                     }
                     EvalVal.Err("#N/A")
                 }
                 "XLOOKUP" -> {
                     if (rawArgs.size < 3) return EvalVal.Err("#VALUE!")
-                    val needleStr = asString(evalArg(rawArgs[0]))
+                    val needle = evalArg(rawArgs[0])
                     val lookupVals = resolveRangeValues(rawArgs[1])
                     val returnVals = resolveRangeValues(rawArgs[2])
                     val notFoundVal = rawArgs.getOrNull(3)?.let(::evalArg) ?: EvalVal.Err("#N/A")
-                    val idx = lookupVals.indexOfFirst { asString(it).equals(needleStr, ignoreCase = true) }
+                    val idx = lookupVals.indexOfFirst { valuesEqual(it, needle) }
                     if (idx >= 0) returnVals.getOrNull(idx) ?: notFoundVal else notFoundVal
                 }
                 "MATCH" -> {
                     if (rawArgs.size < 2) return EvalVal.Err("#VALUE!")
-                    val needle = asString(evalArg(rawArgs[0]))
+                    val needle = evalArg(rawArgs[0])
                     val range = resolveRangeValues(rawArgs[1])
-                    val idx = range.indexOfFirst { asString(it).equals(needle, ignoreCase = true) }
+                    val idx = range.indexOfFirst { valuesEqual(it, needle) }
                     if (idx < 0) EvalVal.Err("#N/A") else EvalVal.Num((idx + 1).toDouble())
                 }
                 "INDEX" -> {
@@ -697,6 +876,18 @@ object XlsxFormulaEngine {
                     val v = rawArgs.getOrNull(0)?.let(::evalArg) ?: EvalVal.Empty
                     EvalVal.Bool(v is EvalVal.Str)
                 }
+                "ISERROR" -> {
+                    val v = rawArgs.getOrNull(0)?.let(::evalArg) ?: EvalVal.Empty
+                    EvalVal.Bool(v is EvalVal.Err)
+                }
+                "ISERR" -> {
+                    val v = rawArgs.getOrNull(0)?.let(::evalArg) ?: EvalVal.Empty
+                    EvalVal.Bool(v is EvalVal.Err && v.code != "#N/A")
+                }
+                "ISLOGICAL" -> {
+                    val v = rawArgs.getOrNull(0)?.let(::evalArg) ?: EvalVal.Empty
+                    EvalVal.Bool(v is EvalVal.Bool)
+                }
                 "LEN" -> EvalVal.Num(asString(evalArg(rawArgs.getOrNull(0) ?: "\"\"")).length.toDouble())
                 "TRIM" -> EvalVal.Str(asString(evalArg(rawArgs.getOrNull(0) ?: "\"\"")).trim())
                 "UPPER" -> EvalVal.Str(asString(evalArg(rawArgs.getOrNull(0) ?: "\"\"")).uppercase())
@@ -716,6 +907,33 @@ object XlsxFormulaEngine {
                     val start = ((asNum(evalArg(rawArgs.getOrNull(1) ?: "1")) ?: 1.0).toInt() - 1).coerceAtLeast(0)
                     val len = (asNum(evalArg(rawArgs.getOrNull(2) ?: "1")) ?: 1.0).toInt().coerceAtLeast(0)
                     EvalVal.Str(if (start >= s.length) "" else s.substring(start, (start + len).coerceAtMost(s.length)))
+                }
+                "FIND", "SEARCH" -> {
+                    if (rawArgs.size < 2) return EvalVal.Err("#VALUE!")
+                    val needle = asString(evalArg(rawArgs[0]))
+                    val haystack = asString(evalArg(rawArgs[1]))
+                    val startIdx = ((asNum(rawArgs.getOrNull(2)?.let(::evalArg) ?: EvalVal.Num(1.0)) ?: 1.0).toInt() - 1).coerceAtLeast(0)
+                    val hit = haystack.indexOf(needle, startIndex = startIdx, ignoreCase = (fn == "SEARCH"))
+                    if (hit < 0) EvalVal.Err("#VALUE!") else EvalVal.Num((hit + 1).toDouble())
+                }
+                "REPLACE" -> {
+                    if (rawArgs.size < 4) return EvalVal.Err("#VALUE!")
+                    val oldText = asString(evalArg(rawArgs[0]))
+                    val startPos = ((asNum(evalArg(rawArgs[1])) ?: 1.0).toInt() - 1).coerceAtLeast(0).coerceAtMost(oldText.length)
+                    val numChars = (asNum(evalArg(rawArgs[2])) ?: 0.0).toInt().coerceAtLeast(0)
+                    val newText = asString(evalArg(rawArgs[3]))
+                    val endPos = (startPos + numChars).coerceAtMost(oldText.length)
+                    EvalVal.Str(oldText.substring(0, startPos) + newText + oldText.substring(endPos))
+                }
+                "REPT" -> {
+                    if (rawArgs.size < 2) return EvalVal.Err("#VALUE!")
+                    val txt = asString(evalArg(rawArgs[0]))
+                    val times = (asNum(evalArg(rawArgs[1])) ?: 0.0).toInt().coerceIn(0, 500)
+                    EvalVal.Str(txt.repeat(times))
+                }
+                "EXACT" -> {
+                    if (rawArgs.size < 2) return EvalVal.Err("#VALUE!")
+                    EvalVal.Bool(asString(evalArg(rawArgs[0])) == asString(evalArg(rawArgs[1])))
                 }
                 "PROPER" -> {
                     val s = asString(evalArg(rawArgs.getOrNull(0) ?: "\"\""))
@@ -778,13 +996,26 @@ object XlsxFormulaEngine {
                     }
                     EvalVal.Str(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(cal.time))
                 }
-                else -> EvalVal.Err("#NAME?")
+                else -> {
+                    unsupportedSink?.add(fn)
+                    EvalVal.Err("#NAME?")
+                }
             }
         }
 
         private fun parseFlexibleDate(raw: String): java.util.Calendar? {
             val clean = raw.trim()
             if (clean.isEmpty()) return null
+            // Support Excel numeric serial dates (days since 1899-12-30)
+            clean.toDoubleOrNull()?.let { serial ->
+                if (serial >= 1.0 && serial < 2958466.0) {
+                    return java.util.Calendar.getInstance(Locale.US).apply {
+                        clear()
+                        set(1899, java.util.Calendar.DECEMBER, 30)
+                        add(java.util.Calendar.DAY_OF_YEAR, serial.toInt())
+                    }
+                }
+            }
             val patterns = listOf("yyyy-MM-dd", "dd/MM/yyyy", "MM/dd/yyyy", "yyyy/MM/dd")
             for (pat in patterns) {
                 runCatching {
@@ -886,7 +1117,33 @@ object XlsxFormulaEngine {
         resolveSheet: (String) -> String?,
         evalCell: (String, Int, Int) -> EvalVal,
         sheetDataMap: Map<String, Map<Pair<Int, Int>, RawCell>>,
-    ): EvalVal = Parser(formula.removePrefix("="), currentSheet, resolveSheet, evalCell, sheetDataMap).parse()
+        definedNames: Map<String, String> = emptyMap(),
+        unsupportedSink: MutableSet<String>? = null,
+    ): EvalVal = Parser(
+        expr = formula.removePrefix("="),
+        currentSheet = currentSheet,
+        resolveSheet = resolveSheet,
+        evalCell = evalCell,
+        sheetDataMap = sheetDataMap,
+        definedNames = definedNames,
+        unsupportedSink = unsupportedSink,
+    ).parse()
+
+    private fun loadDefinedNames(entries: Map<String, ByteArray>): Map<String, String> {
+        val wbBytes = entries["xl/workbook.xml"] ?: return emptyMap()
+        val doc = runCatching { parseXml(wbBytes) }.getOrNull() ?: return emptyMap()
+        val nodes = doc.getElementsByTagNameNS("*", "definedName")
+        val out = LinkedHashMap<String, String>()
+        for (i in 0 until nodes.length) {
+            val el = nodes.item(i) as? Element ?: continue
+            val name = el.getAttribute("name").trim().uppercase(Locale.US)
+            val target = el.textContent.orEmpty().trim()
+            if (name.isNotEmpty() && target.isNotEmpty()) {
+                out[name] = target
+            }
+        }
+        return out
+    }
 
     private fun splitSheetRef(token: String): Pair<String?, String> {
         val bang = token.indexOf('!')
@@ -921,6 +1178,7 @@ object XlsxFormulaEngine {
             }
             "b" -> EvalVal.Bool(vText == "1")
             "str" -> EvalVal.Str(vText)
+            "e" -> EvalVal.Err(vText.ifBlank { "#VALUE!" })
             else -> vText.toDoubleOrNull()?.let { EvalVal.Num(it) } ?: if (vText.isEmpty()) EvalVal.Empty else EvalVal.Str(vText)
         }
     }

@@ -198,3 +198,87 @@ interface PluginDao {
     suspend fun deleteById(id: String)
 }
 
+@Dao
+interface ToolEcosystemDao {
+    // Tool configs
+    @Query("SELECT * FROM tool_configs")
+    fun observeToolConfigs(): Flow<List<ToolConfigEntity>>
+
+    @Query("SELECT * FROM tool_configs")
+    suspend fun getAllToolConfigs(): List<ToolConfigEntity>
+
+    @Query("SELECT * FROM tool_configs WHERE toolId = :toolId LIMIT 1")
+    suspend fun getToolConfig(toolId: String): ToolConfigEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertToolConfig(config: ToolConfigEntity)
+
+    // File versions
+    @Query("SELECT * FROM file_versions WHERE workspaceId = :workspaceId AND fileName = :fileName ORDER BY versionNumber DESC")
+    suspend fun getFileVersions(workspaceId: String, fileName: String): List<FileVersionEntity>
+
+    @Query("SELECT * FROM file_versions WHERE workspaceId = :workspaceId ORDER BY createdAt DESC LIMIT :limit")
+    fun observeWorkspaceFileVersions(workspaceId: String, limit: Int = 60): Flow<List<FileVersionEntity>>
+
+    @Query("SELECT * FROM file_versions WHERE id = :id LIMIT 1")
+    suspend fun getFileVersionById(id: String): FileVersionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertFileVersion(version: FileVersionEntity)
+
+    // Execution logs
+    @Query("SELECT * FROM tool_execution_logs ORDER BY createdAt DESC LIMIT :limit")
+    fun observeRecentLogs(limit: Int = 80): Flow<List<ToolExecutionLogEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertExecutionLog(log: ToolExecutionLogEntity)
+
+    @Query("SELECT * FROM tool_execution_logs WHERE toolId = :toolId ORDER BY createdAt DESC LIMIT 1")
+    suspend fun getLastLogForTool(toolId: String): ToolExecutionLogEntity?
+
+    // Workflows
+    @Query("SELECT * FROM workflow_runs WHERE workspaceId = :workspaceId ORDER BY updatedAt DESC LIMIT :limit")
+    fun observeWorkflowRuns(workspaceId: String, limit: Int = 30): Flow<List<WorkflowRunEntity>>
+
+    @Query("SELECT * FROM workflow_runs WHERE runId = :runId LIMIT 1")
+    suspend fun getWorkflowRun(runId: String): WorkflowRunEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertWorkflowRun(run: WorkflowRunEntity)
+
+    @Query("SELECT * FROM workflow_tasks WHERE runId = :runId ORDER BY orderIndex ASC")
+    suspend fun getWorkflowTasks(runId: String): List<WorkflowTaskEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertWorkflowTask(task: WorkflowTaskEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertWorkflowTasks(tasks: List<WorkflowTaskEntity>)
+
+    // Saved pipelines
+    @Query("SELECT * FROM saved_pipelines WHERE workspaceId = :workspaceId ORDER BY updatedAt DESC")
+    suspend fun getPipelines(workspaceId: String): List<SavedPipelineEntity>
+
+    @Query("SELECT * FROM saved_pipelines WHERE workspaceId = :workspaceId AND LOWER(name) = LOWER(:name) LIMIT 1")
+    suspend fun getPipelineByName(workspaceId: String, name: String): SavedPipelineEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPipeline(pipeline: SavedPipelineEntity)
+
+    @Query("DELETE FROM saved_pipelines WHERE id = :id")
+    suspend fun deletePipeline(id: String)
+
+    // Local datasets
+    @Query("SELECT * FROM local_datasets WHERE workspaceId = :workspaceId ORDER BY updatedAt DESC")
+    suspend fun getDatasets(workspaceId: String): List<LocalDatasetEntity>
+
+    @Query("SELECT * FROM local_datasets WHERE workspaceId = :workspaceId AND LOWER(tableName) = LOWER(:tableName) LIMIT 1")
+    suspend fun getDatasetByName(workspaceId: String, tableName: String): LocalDatasetEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDataset(dataset: LocalDatasetEntity)
+
+    @Query("DELETE FROM local_datasets WHERE workspaceId = :workspaceId AND LOWER(tableName) = LOWER(:tableName)")
+    suspend fun deleteDatasetByName(workspaceId: String, tableName: String)
+}
+

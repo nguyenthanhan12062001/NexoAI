@@ -22,10 +22,15 @@ import com.example.data.ImportedExtensionResult
 import com.example.data.db.ChatMessageEntity
 import com.example.data.db.ChatSessionEntity
 import com.example.data.db.DocumentEntity
+import com.example.data.db.FileVersionEntity
 import com.example.data.db.MemoryNoteEntity
 import com.example.data.db.PluginEntity
 import com.example.data.db.SkillEntity
+import com.example.data.db.ToolExecutionLogEntity
+import com.example.data.db.WorkflowRunEntity
+import com.example.data.db.WorkflowTaskEntity
 import com.example.data.db.WorkspaceEntity
+import com.example.tools.RegisteredTool
 import com.example.llm.CatalogModel
 import com.example.llm.KiloCatalogService
 import com.example.office.DocxProEngine
@@ -153,6 +158,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val plugins: StateFlow<List<PluginEntity>> = skillPluginRepo.observePlugins()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
+    val registeredTools: StateFlow<List<RegisteredTool>> = app.toolRegistry.tools
+
+    val workspaceFileVersions: StateFlow<List<FileVersionEntity>> = activeWorkspace.flatMapLatest { ws ->
+        if (ws == null) flowOf(emptyList()) else app.fileVersionRepository.observeWorkspaceVersions(ws.id)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val workspaceWorkflows: StateFlow<List<WorkflowRunEntity>> = activeWorkspace.flatMapLatest { ws ->
+        if (ws == null) flowOf(emptyList()) else app.workflowOrchestrator.observeRuns(ws.id)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val recentToolLogs: StateFlow<List<ToolExecutionLogEntity>> = app.database.toolEcosystemDao()
+        .observeRecentLogs(limit = 80)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     val sessions: StateFlow<List<ChatSessionEntity>> = activeWorkspace.flatMapLatest { ws ->
         if (ws == null) flowOf(emptyList()) else chatRepo.observeSessions(ws.id)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
@@ -230,6 +249,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _showSkillsPluginsDialog = MutableStateFlow(false)
     val showSkillsPluginsDialog: StateFlow<Boolean> = _showSkillsPluginsDialog.asStateFlow()
+
+    private val _showToolEcosystemDialog = MutableStateFlow(false)
+    val showToolEcosystemDialog: StateFlow<Boolean> = _showToolEcosystemDialog.asStateFlow()
+
+    private val _showAgentActivityDialog = MutableStateFlow(false)
+    val showAgentActivityDialog: StateFlow<Boolean> = _showAgentActivityDialog.asStateFlow()
 
     private val _previewState = MutableStateFlow<DocumentPreviewState?>(null)
     val previewState: StateFlow<DocumentPreviewState?> = _previewState.asStateFlow()
@@ -309,6 +334,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openSkillsPlugins(open: Boolean) {
         _showSkillsPluginsDialog.value = open
+    }
+
+    fun openToolEcosystem(open: Boolean) {
+        _showToolEcosystemDialog.value = open
+    }
+
+    fun openAgentActivity(open: Boolean) {
+        _showAgentActivityDialog.value = open
+    }
+
+    suspend fun loadWorkflowTasks(runId: String): List<WorkflowTaskEntity> =
+        withContext(Dispatchers.IO) {
+            app.database.toolEcosystemDao().getWorkflowTasks(runId)
+        }
+
+    fun toggleToolEnabled(toolId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            app.toolRegistry.setToolEnabled(toolId, enabled)
+        }
+    }
+
+    fun rollbackFileVersion(fileName: String, versionNumber: Int) {
+        viewModelScope.launch {
+            val ws = activeWorkspace.value ?: return@launch
+            val wsDir = workspaceRepo.workspaceDir(ws.id)
+            val res = app.fileVersionRepository.rollbackFile(
+                workspaceId = ws.id,
+                workspaceDir = wsDir,
+                fileName = fileName,
+                targetVersionNumber = versionNumber,
+            )
+            res.onSuccess { restored ->
+                workspaceRepo.syncWorkspaceFiles(ws.id)
+                val strings = appStringsFor(settings.value.appLanguage)
+                _statusToast.value = strings.toolRollbackSuccessToast(restored.fileName, restored.versionNumber)
+            }.onFailure { err ->
+                _statusToast.value = err.message ?: "Rollback failed"
+            }
+        }
+    }
+
+    fun cancelWorkflowRun(runId: String) {
+        viewModelScope.launch {
+            app.workflowOrchestrator.cancelWorkflow(runId)
+        }
+    }
+
+    fun resolveToolApproval(approved: Boolean) {
+        agentEngine.resolvePendingApproval(approved)
     }
 
     fun setDocSearchQuery(q: String) {
@@ -587,6 +661,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             workspaceRepo.deleteDocument(doc)
             _selectedDocIds.value = _selectedDocIds.value - doc.id
         }
+    }
+
+    fun deleteSelectedDocuments() {
+        val ids = _selectedDocIds.value
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val docsToDelete = workspaceRepo.getDocumentsByIds(ids.toList())
+            docsToDelete.forEach { workspaceRepo.deleteDocument(it) }
+            _selectedDocIds.value = emptySet()
+        }
+    }
+
+    fun createShareSelectedDocumentsIntent(): Intent? {
+        val ids = _selectedDocIds.value
+        if (ids.isEmpty()) return null
+        val selectedDocs = documents.value.filter { it.id in ids }
+        if (selectedDocs.isEmpty()) return null
+        if (selectedDocs.size == 1) {
+            return createShareOrViewIntent(selectedDocs.first(), isViewAction = false)
+        }
+        val uris = ArrayList<Uri>()
+        selectedDocs.forEach { doc ->
+            val file = workspaceRepo.resolveDocumentFile(doc)
+            if (file.exists()) {
+                uris.add(FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file))
+            }
+        }
+        if (uris.isEmpty()) return null
+        val sendIntent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "*/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        return Intent.createChooser(sendIntent, selectedDocs.joinToString { it.fileName }.take(48))
     }
 
     // -------------------------------------------------------------------------

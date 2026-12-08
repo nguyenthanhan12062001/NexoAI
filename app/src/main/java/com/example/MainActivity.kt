@@ -59,11 +59,14 @@ import com.example.ui.components.ScanToPdfDialog
 import com.example.ui.components.WorkspaceSheet
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.i18n.appStringsFor
+import androidx.compose.ui.platform.testTag
+import com.example.ui.screens.AgentActivityCenterDialog
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.DocumentPreviewDialog
 import com.example.ui.screens.DocumentsScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SkillsPluginsDialog
+import com.example.ui.screens.ToolEcosystemDialog
 import com.example.ui.theme.NexoTheme
 import com.example.ui.viewmodel.MainTab
 import com.example.ui.viewmodel.MainViewModel
@@ -112,8 +115,22 @@ class MainActivity : ComponentActivity() {
             val showScanToPdf by vm.showScanToPdf.collectAsStateWithLifecycle()
             val isCreatingScanPdf by vm.isCreatingScanPdf.collectAsStateWithLifecycle()
             val showSkillsPluginsDialog by vm.showSkillsPluginsDialog.collectAsStateWithLifecycle()
+            val showToolEcosystemDialog by vm.showToolEcosystemDialog.collectAsStateWithLifecycle()
+            val showAgentActivityDialog by vm.showAgentActivityDialog.collectAsStateWithLifecycle()
+            val registeredTools by vm.registeredTools.collectAsStateWithLifecycle()
+            val workspaceFileVersions by vm.workspaceFileVersions.collectAsStateWithLifecycle()
+            val workspaceWorkflows by vm.workspaceWorkflows.collectAsStateWithLifecycle()
+            val recentToolLogs by vm.recentToolLogs.collectAsStateWithLifecycle()
             val activeSkillsPluginsCount = remember(skills, plugins) {
                 skills.count { it.isEnabled } + plugins.count { it.isEnabled }
+            }
+            val enabledToolsCount = remember(registeredTools) {
+                registeredTools.count { it.isEnabled && it.availability.isAvailable }
+            }
+            val hasActiveAgentActivity = remember(workspaceWorkflows, streamState.isRunning) {
+                streamState.isRunning || workspaceWorkflows.any {
+                    it.status in setOf("RUNNING", "PENDING", "RETRYING", "WAITING_FOR_APPROVAL")
+                }
             }
 
             var isChatDrawerOpen by remember { mutableStateOf(false) }
@@ -199,6 +216,14 @@ class MainActivity : ComponentActivity() {
                                          onToggleAdaptiveLearning = vm::setAdaptiveLearningEnabled,
                                         activeSkillsPluginsCount = activeSkillsPluginsCount,
                                         onOpenSkillsPlugins = { vm.openSkillsPlugins(true) },
+                                        enabledToolsCount = enabledToolsCount,
+                                        totalToolsCount = registeredTools.size,
+                                        onOpenToolEcosystem = { vm.openToolEcosystem(true) },
+                                        registeredTools = registeredTools,
+                                        workflowRunsCount = workspaceWorkflows.size,
+                                        fileVersionsCount = workspaceFileVersions.size,
+                                        toolLogsCount = recentToolLogs.size,
+                                        onOpenAgentActivity = { vm.openAgentActivity(true) },
                                         onWipeAllData = vm::wipeAllLocalData,
                                     )
                                 }
@@ -274,6 +299,8 @@ class MainActivity : ComponentActivity() {
                                                 activeSkillsPluginsCount = activeSkillsPluginsCount,
                                                 onOpenSkillsPlugins = { vm.openSkillsPlugins(true) },
                                                 onOpenScanPdf = { vm.openScanToPdf(true) },
+                                                hasActiveAgentActivity = hasActiveAgentActivity,
+                                                onOpenAgentActivity = { vm.openAgentActivity(true) },
                                                 onGetSavedScrollState = vm::getChatScrollState,
                                                 onSaveScrollState = vm::saveChatScrollState,
                                                 onDrawerOpenChanged = { open -> isChatDrawerOpen = open },
@@ -289,6 +316,7 @@ class MainActivity : ComponentActivity() {
                                             DocumentsScreen(
                                                 workspace = activeWorkspace,
                                                 documents = filteredDocs,
+                                                hasAnyDocsInWorkspace = documents.isNotEmpty(),
                                                 searchQuery = docSearch,
                                                 activeFilter = docFilter,
                                                 selectedDocIds = selectedDocIds,
@@ -299,6 +327,18 @@ class MainActivity : ComponentActivity() {
                                                 onClearSelection = vm::clearDocSelection,
                                                 onImportMultipleAndNewChat = vm::importFilesAndOpenNewChat,
                                                 onOpenNewChatWithSelected = vm::openNewChatWithSelectedDocs,
+                                                onShareSelected = {
+                                                    vm.createShareSelectedDocumentsIntent()?.let { shareIntent ->
+                                                        runCatching { startActivity(shareIntent) }.onFailure {
+                                                            Toast.makeText(
+                                                                this@MainActivity,
+                                                                "Cannot share selected documents",
+                                                                Toast.LENGTH_SHORT,
+                                                            ).show()
+                                                        }
+                                                    }
+                                                },
+                                                onDeleteSelected = vm::deleteSelectedDocuments,
                                                 onOpenNewChatWithSingle = vm::openNewChatWithSingleDoc,
                                                 onToggleTemplate = vm::toggleDocumentTemplate,
                                                 onPreviewDocument = vm::openDocumentPreview,
@@ -376,6 +416,69 @@ class MainActivity : ComponentActivity() {
                                 onSavePlugin = vm::savePlugin,
                                 onDeletePlugin = vm::deletePlugin,
                                 onImportFileUri = vm::importSkillOrPluginFromUri,
+                            )
+                        }
+
+                        if (showToolEcosystemDialog) {
+                            ToolEcosystemDialog(
+                                tools = registeredTools,
+                                fileVersions = workspaceFileVersions,
+                                workflowRuns = workspaceWorkflows,
+                                onDismiss = { vm.openToolEcosystem(false) },
+                                onToggleTool = vm::toggleToolEnabled,
+                                onRollbackVersion = vm::rollbackFileVersion,
+                                onCancelWorkflow = vm::cancelWorkflowRun,
+                            )
+                        }
+
+                        if (showAgentActivityDialog) {
+                            AgentActivityCenterDialog(
+                                workflowRuns = workspaceWorkflows,
+                                toolLogs = recentToolLogs,
+                                onLoadWorkflowTasks = vm::loadWorkflowTasks,
+                                onCancelWorkflow = vm::cancelWorkflowRun,
+                                onDismiss = { vm.openAgentActivity(false) },
+                            )
+                        }
+
+                        streamState.pendingApproval?.let { pending ->
+                            AlertDialog(
+                                onDismissRequest = { vm.resolveToolApproval(false) },
+                                title = { Text(appStrings.toolApprovalTitle) },
+                                text = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text(
+                                            text = pending.toolId,
+                                            style = MaterialTheme.typography.titleSmall,
+                                        )
+                                        Text(
+                                            text = pending.reason,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                        )
+                                        if (pending.summary.isNotBlank()) {
+                                            Text(
+                                                text = pending.summary,
+                                                style = MaterialTheme.typography.bodySmall,
+                                            )
+                                        }
+                                    }
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = { vm.resolveToolApproval(true) },
+                                        modifier = Modifier.testTag("approve_tool_button"),
+                                    ) {
+                                        Text(appStrings.toolApprovalAllow)
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(
+                                        onClick = { vm.resolveToolApproval(false) },
+                                        modifier = Modifier.testTag("decline_tool_button"),
+                                    ) {
+                                        Text(appStrings.toolApprovalDecline)
+                                    }
+                                },
                             )
                         }
 

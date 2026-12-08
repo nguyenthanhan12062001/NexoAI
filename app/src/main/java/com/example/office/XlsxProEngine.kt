@@ -29,6 +29,7 @@ import javax.xml.transform.stream.StreamResult
 @Serializable
 data class WorkbookSpec(
     val sheets: List<SheetSpec> = emptyList(),
+    val namedRanges: Map<String, String> = emptyMap(),
 )
 
 @Serializable
@@ -185,7 +186,12 @@ object XlsxProEngine {
             }
             JsonObject(map)
         }
-        return json.decodeFromJsonElement(WorkbookSpec.serializer(), JsonObject(mapOf("sheets" to JsonArray(normalizedSheets))))
+        val rootMap = LinkedHashMap<String, JsonElement>()
+        rootMap["sheets"] = JsonArray(normalizedSheets)
+        if (rootEl is JsonObject) {
+            rootEl["namedRanges"]?.let { rootMap["namedRanges"] = it }
+        }
+        return json.decodeFromJsonElement(WorkbookSpec.serializer(), JsonObject(rootMap))
     }
 
     fun createWorkbookFromJsonSpec(specJson: String, outFile: File): XlsxAuditReport {
@@ -214,8 +220,7 @@ object XlsxProEngine {
             sheetsEl.append("""<sheet name="${xmlEscape(safeSheetName)}" sheetId="$num" r:id="rId$num"/>""")
             wbRels.append("""<Relationship Id="rId$num" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet$num.xml"/>""")
 
-            if (hasChart && sheet.chart != null) {
-                val cSpec = sheet.chart
+            sheet.chart?.let { cSpec ->
                 entries["xl/worksheets/_rels/sheet$num.xml.rels"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing$chartIndex.xml"/>
@@ -237,9 +242,20 @@ object XlsxProEngine {
         val stylesRelId = "rId${spec.sheets.size + 1}"
         wbRels.append("""<Relationship Id="$stylesRelId" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>""")
 
+        val definedNamesXml = if (spec.namedRanges.isNotEmpty()) {
+            val items = spec.namedRanges.entries.joinToString("") { (name, formulaRef) ->
+                val cleanName = name.trim().replace(Regex("""[^A-Za-z0-9_.]"""), "_")
+                val cleanRef = formulaRef.trim().removePrefix("=")
+                """<definedName name="${xmlEscape(cleanName)}">${xmlEscape(cleanRef)}</definedName>"""
+            }
+            "\n  <definedNames>$items</definedNames>"
+        } else {
+            ""
+        }
+
         entries["xl/workbook.xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets>$sheetsEl</sheets>
+  <sheets>$sheetsEl</sheets>$definedNamesXml
 </workbook>""".toByteArray(Charsets.UTF_8)
 
         entries["xl/_rels/workbook.xml.rels"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -912,6 +928,60 @@ object XlsxProEngine {
                 )
             }.getOrNull()
         }
+    }
+
+    data class SheetInspection(
+        val name: String,
+        val rowCount: Int,
+        val formulaCount: Int,
+        val dataValidationCount: Int,
+        val conditionalFormattingCount: Int,
+        val hasAutoFilter: Boolean,
+        val hasFrozenHeader: Boolean,
+    )
+
+    data class WorkbookInspection(
+        val fileName: String,
+        val sheets: List<SheetInspection>,
+        val chartCount: Int,
+        val namedRanges: Map<String, String>,
+    )
+
+    fun inspectWorkbookStructure(file: File): WorkbookInspection {
+        val entries = readZip(file)
+        val sheetMetas = KotlinOoxmlEngine.listXlsxSheets(file)
+        val sheetInspections = sheetMetas.map { meta ->
+            val bytes = entries[meta.path]
+            if (bytes == null) {
+                SheetInspection(meta.name, 0, 0, 0, 0, false, false)
+            } else {
+                val doc = parseXml(bytes)
+                val rows = doc.getElementsByTagNameNS("*", "row").length
+                val formulas = doc.getElementsByTagNameNS("*", "f").length
+                val dvs = doc.getElementsByTagNameNS("*", "dataValidation").length
+                val cfs = doc.getElementsByTagNameNS("*", "cfRule").length
+                val hasAf = doc.getElementsByTagNameNS("*", "autoFilter").length > 0
+                val hasFreeze = doc.getElementsByTagNameNS("*", "pane").length > 0
+                SheetInspection(meta.name, rows, formulas, dvs, cfs, hasAf, hasFreeze)
+            }
+        }
+        val charts = entries.keys.count { it.matches(Regex("""xl/charts/chart\d+\.xml""")) }
+        val named = linkedMapOf<String, String>()
+        entries["xl/workbook.xml"]?.let { wbBytes ->
+            val doc = parseXml(wbBytes)
+            val nodes = doc.getElementsByTagNameNS("*", "definedName")
+            for (i in 0 until nodes.length) {
+                val el = nodes.item(i) as? Element ?: continue
+                val n = el.getAttribute("name").trim()
+                if (n.isNotEmpty()) named[n] = el.textContent.orEmpty().trim()
+            }
+        }
+        return WorkbookInspection(
+            fileName = file.name,
+            sheets = sheetInspections,
+            chartCount = charts,
+            namedRanges = named,
+        )
     }
 
     private fun xmlEscape(text: String): String = text

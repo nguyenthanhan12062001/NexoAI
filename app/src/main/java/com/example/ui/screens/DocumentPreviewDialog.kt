@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -37,6 +38,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Code
@@ -103,9 +106,26 @@ import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.LocalNexoColors
 import com.example.ui.theme.NexoDanger
 import com.example.ui.viewmodel.DocumentPreviewState
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.text.DecimalFormat
 import kotlin.math.roundToInt
+
+private val NUMERIC_FINANCIAL_REGEX = Regex(
+    """^[+-]?(?:[$€£¥₫]|\b(?:VND|USD|EUR|IDR)\b)?\s*\d{1,3}(?:[.,]\d{3})*(?:[.,]\d+)?\s*(?:[%₫€£¥$]|VND|USD|EUR|IDR|đ)?$""",
+    RegexOption.IGNORE_CASE,
+)
+private val SIMPLE_NUMBER_REGEX = Regex("""^[+-]?\d+(?:[.,]\d+)?%?$""")
+private val DATE_LIKE_REGEX = Regex("""^(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})$""")
+
+fun isNumericOrFinancialCell(raw: String): Boolean {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed.length > 36) return false
+    return SIMPLE_NUMBER_REGEX.matches(trimmed) ||
+        NUMERIC_FINANCIAL_REGEX.matches(trimmed) ||
+        DATE_LIKE_REGEX.matches(trimmed)
+}
 
 @Composable
 fun DocumentPreviewDialog(
@@ -234,26 +254,10 @@ fun DocumentPreviewDialog(
                             ZoomableImageViewer(state = state)
                         }
                         state.slideCards.isNotEmpty() -> {
-                            LazyColumn(
-                                verticalArrangement = Arrangement.spacedBy(14.dp),
-                                modifier = Modifier.fillMaxSize(),
-                            ) {
-                                items(state.slideCards, key = { it.slideNumber }) { slide ->
-                                    Column {
-                                        Text(
-                                            text = "Slide ${slide.slideNumber} / ${state.slideCards.size}",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = colors.textSecondary,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(bottom = 4.dp),
-                                        )
-                                        PptxSlideVisualCard(
-                                            slide = slide,
-                                            totalSlides = state.slideCards.size,
-                                        )
-                                    }
-                                }
-                            }
+                            PptxPreviewViewer(
+                                slideCards = state.slideCards,
+                                documentId = state.document.id,
+                            )
                         }
                         state.pdfPages.isNotEmpty() -> {
                             PdfPreviewViewer(state = state)
@@ -296,16 +300,28 @@ fun DocumentPreviewDialog(
                                 if (showRawCode) {
                                     LineNumberedMonospaceBox(text = state.textContent, modifier = Modifier.weight(1f))
                                 } else {
-                                    Column(
+                                    Box(
+                                        contentAlignment = Alignment.TopCenter,
                                         modifier = Modifier
                                             .weight(1f)
                                             .fillMaxWidth()
                                             .verticalScroll(rememberScrollState()),
                                     ) {
-                                        MarkdownText(
-                                            markdown = state.textContent.ifBlank { "(Không có nội dung văn bản)" },
-                                        )
-                                        Spacer(Modifier.height(24.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(16.dp),
+                                            color = colors.card,
+                                            modifier = Modifier
+                                                .widthIn(max = 700.dp)
+                                                .fillMaxWidth()
+                                                .border(1.dp, colors.border.copy(alpha = 0.75f), RoundedCornerShape(16.dp)),
+                                        ) {
+                                            Column(modifier = Modifier.padding(horizontal = 18.dp, vertical = 16.dp)) {
+                                                MarkdownText(
+                                                    markdown = state.textContent.ifBlank { "(Không có nội dung văn bản)" },
+                                                )
+                                                Spacer(Modifier.height(16.dp))
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -430,8 +446,18 @@ private fun PdfPreviewViewer(state: DocumentPreviewState) {
         }
     }
 
+    LaunchedEffect(pdfListState) {
+        snapshotFlow { pdfListState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { firstIdx ->
+                if (state.pdfPages.isNotEmpty()) {
+                    activeJumpPage = (firstIdx + 1).coerceIn(1, state.pdfPages.size)
+                }
+            }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
-        // Page jump strip + Zoom bar
+        // Prev / Page Jump / Next + Zoom bar
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -439,6 +465,24 @@ private fun PdfPreviewViewer(state: DocumentPreviewState) {
                 .fillMaxWidth()
                 .padding(bottom = 8.dp),
         ) {
+            IconButton(
+                onClick = {
+                    val prev = (activeJumpPage - 1).coerceAtLeast(1)
+                    activeJumpPage = prev
+                    scope.launch { pdfListState.animateScrollToItem(prev - 1) }
+                },
+                enabled = activeJumpPage > 1,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(colors.surfaceElevated),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                    contentDescription = strings.previewPrevLabel,
+                    tint = if (activeJumpPage > 1) colors.textPrimary else colors.textSecondary.copy(alpha = 0.4f),
+                )
+            }
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.weight(1f),
@@ -466,6 +510,24 @@ private fun PdfPreviewViewer(state: DocumentPreviewState) {
                     }
                 }
             }
+            IconButton(
+                onClick = {
+                    val next = (activeJumpPage + 1).coerceAtMost(state.pdfPages.size.coerceAtLeast(1))
+                    activeJumpPage = next
+                    scope.launch { pdfListState.animateScrollToItem(next - 1) }
+                },
+                enabled = activeJumpPage < state.pdfPages.size,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(colors.surfaceElevated),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = strings.previewNextLabel,
+                    tint = if (activeJumpPage < state.pdfPages.size) colors.textPrimary else colors.textSecondary.copy(alpha = 0.4f),
+                )
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -479,7 +541,7 @@ private fun PdfPreviewViewer(state: DocumentPreviewState) {
                             else -> 1f
                         }
                     }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
             ) {
                 Icon(Icons.Rounded.ZoomIn, contentDescription = "Zoom PDF", tint = colors.accentSecondary, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(3.dp))
@@ -543,16 +605,19 @@ private fun SpreadsheetPreviewViewer(state: DocumentPreviewState) {
     var activeTab by remember(state.document.id) { mutableStateOf(XlsxPreviewTab.TABLE) }
     var activeSheetIndex by remember(state.document.id) { mutableIntStateOf(0) }
     var selectedCell by remember(state.document.id) { mutableStateOf<Pair<String, String>?>(null) }
+    var tableZoom by remember(state.document.id) { mutableFloatStateOf(1f) }
 
     val activeSheet = state.spreadsheetSheets.getOrElse(activeSheetIndex) { state.spreadsheetSheets.first() }
+    val colWidthDp = (128f * tableZoom).roundToInt()
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Top toggle + Sheet tabs
+        // Top toggle + zoom + sheet tabs
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
                 .padding(bottom = 8.dp),
         ) {
             PreviewModeChip(
@@ -575,31 +640,60 @@ private fun SpreadsheetPreviewViewer(state: DocumentPreviewState) {
                 selected = activeTab == XlsxPreviewTab.MARKDOWN,
                 onClick = { activeTab = XlsxPreviewTab.MARKDOWN },
             )
-            if (state.spreadsheetSheets.size > 1 && activeTab == XlsxPreviewTab.TABLE) {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    itemsIndexed(state.spreadsheetSheets) { idx, sheet ->
-                        val selected = idx == activeSheetIndex
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (selected) colors.accentPrimary.copy(alpha = 0.22f) else colors.surfaceElevated)
-                                .border(1.dp, if (selected) colors.accentSecondary else colors.border, CircleShape)
-                                .clickable {
-                                    activeSheetIndex = idx
-                                    selectedCell = null
-                                }
-                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                        ) {
-                            Text(
-                                text = sheet.name,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (selected) colors.accentSecondary else colors.textPrimary,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                            )
+            if (activeTab == XlsxPreviewTab.TABLE) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(colors.surfaceElevated)
+                        .border(1.dp, colors.border, CircleShape)
+                        .clickable {
+                            tableZoom = when {
+                                tableZoom < 0.95f -> 1.0f
+                                tableZoom < 1.15f -> 1.25f
+                                else -> 0.85f
+                            }
                         }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Icon(Icons.Rounded.ZoomIn, contentDescription = null, tint = colors.accentSecondary, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = "${(tableZoom * 100).roundToInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
+
+        if (state.spreadsheetSheets.size > 1 && activeTab == XlsxPreviewTab.TABLE) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
+            ) {
+                itemsIndexed(state.spreadsheetSheets) { idx, sheet ->
+                    val selected = idx == activeSheetIndex
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (selected) colors.accentPrimary.copy(alpha = 0.22f) else colors.surfaceElevated)
+                            .border(1.dp, if (selected) colors.accentSecondary else colors.border, CircleShape)
+                            .clickable {
+                                activeSheetIndex = idx
+                                selectedCell = null
+                            }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = sheet.name,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (selected) colors.accentSecondary else colors.textPrimary,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                        )
                     }
                 }
             }
@@ -685,8 +779,10 @@ private fun SpreadsheetPreviewViewer(state: DocumentPreviewState) {
                                 for (c in 0 until colCount) {
                                     TableCellBox(
                                         text = KotlinOoxmlEngine.colIndexToLetters(c),
-                                        widthDp = 128,
+                                        widthDp = colWidthDp,
                                         isHeader = true,
+                                        alignEnd = false,
+                                        fontScale = tableZoom,
                                         borderColor = colors.border,
                                         textColor = colors.accentSecondary,
                                     )
@@ -711,16 +807,21 @@ private fun SpreadsheetPreviewViewer(state: DocumentPreviewState) {
                                     text = "${rIdx + 1}",
                                     widthDp = 44,
                                     isHeader = false,
+                                    alignEnd = true,
+                                    fontScale = tableZoom,
                                     borderColor = colors.border.copy(alpha = 0.55f),
                                     textColor = colors.textSecondary,
                                 )
                                 for (c in 0 until colCount) {
                                     val cellVal = row.getOrElse(c) { "" }
                                     val cellRef = "${KotlinOoxmlEngine.colIndexToLetters(c)}${rIdx + 1}"
+                                    val alignRight = !isFirstDataRow && isNumericOrFinancialCell(cellVal)
                                     TableCellBox(
                                         text = cellVal,
-                                        widthDp = 128,
+                                        widthDp = colWidthDp,
                                         isHeader = isFirstDataRow,
+                                        alignEnd = alignRight,
+                                        fontScale = tableZoom,
                                         borderColor = colors.border.copy(alpha = 0.55f),
                                         textColor = colors.textPrimary,
                                         onClick = { selectedCell = cellRef to cellVal },
@@ -1055,24 +1156,30 @@ private fun TableCellBox(
     text: String,
     widthDp: Int,
     isHeader: Boolean,
+    alignEnd: Boolean = false,
+    fontScale: Float = 1f,
     borderColor: Color,
     textColor: Color,
     onClick: (() -> Unit)? = null,
 ) {
     Box(
-        contentAlignment = Alignment.CenterStart,
+        contentAlignment = if (alignEnd) Alignment.CenterEnd else Alignment.CenterStart,
         modifier = Modifier
             .width(widthDp.dp)
-            .defaultMinSize(minHeight = 36.dp)
+            .defaultMinSize(minHeight = (36f * fontScale).dp)
             .border(0.5.dp, borderColor)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 8.dp, vertical = 6.dp),
     ) {
         Text(
             text = text,
-            style = MaterialTheme.typography.bodySmall,
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontSize = (12f * fontScale).sp,
+                lineHeight = (16f * fontScale).sp,
+            ),
             fontWeight = if (isHeader) FontWeight.Bold else FontWeight.Normal,
             color = textColor,
+            textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
@@ -1283,6 +1390,166 @@ private fun slidePaletteFor(themeId: String): SlidePalette = when (themeId.lower
         cardBorder = Color(0xFFCBD5E1),
         muted = Color(0xFF64748B),
     )
+}
+
+@Composable
+private fun PptxPreviewViewer(
+    slideCards: List<SlidePreviewCard>,
+    documentId: String,
+) {
+    val colors = LocalNexoColors.current
+    val strings = LocalAppStrings.current
+    val scope = rememberCoroutineScope()
+    var activeSlideIndex by remember(documentId) { mutableIntStateOf(0) }
+    val thumbListState = rememberLazyListState()
+    val currentSlide = slideCards.getOrElse(activeSlideIndex) { slideCards.first() }
+
+    LaunchedEffect(activeSlideIndex) {
+        if (activeSlideIndex in slideCards.indices) {
+            thumbListState.animateScrollToItem(activeSlideIndex)
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Prev / Slide X of N / Next Navigation Bar
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 10.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(colors.card)
+                .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+        ) {
+            OutlinedButton(
+                onClick = { activeSlideIndex = (activeSlideIndex - 1).coerceAtLeast(0) },
+                enabled = activeSlideIndex > 0,
+                shape = CircleShape,
+                modifier = Modifier.defaultMinSize(minHeight = 40.dp),
+            ) {
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, contentDescription = strings.previewPrevLabel, modifier = Modifier.size(18.dp))
+                Text(strings.previewPrevLabel)
+            }
+            Text(
+                text = strings.previewSlideCounterFormat(activeSlideIndex + 1, slideCards.size),
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.textPrimary,
+                fontWeight = FontWeight.Bold,
+            )
+            OutlinedButton(
+                onClick = { activeSlideIndex = (activeSlideIndex + 1).coerceAtMost(slideCards.lastIndex) },
+                enabled = activeSlideIndex < slideCards.lastIndex,
+                shape = CircleShape,
+                modifier = Modifier.defaultMinSize(minHeight = 40.dp),
+            ) {
+                Text(strings.previewNextLabel)
+                Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = strings.previewNextLabel, modifier = Modifier.size(18.dp))
+            }
+        }
+
+        // Main Interactive Stage
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+        ) {
+            PptxSlideVisualCard(
+                slide = currentSlide,
+                totalSlides = slideCards.size,
+            )
+            if (currentSlide.bullets.isNotEmpty() || currentSlide.subtitle.isNotBlank()) {
+                Spacer(Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.card,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, colors.border, RoundedCornerShape(14.dp)),
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(14.dp),
+                    ) {
+                        Text(
+                            text = currentSlide.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (currentSlide.subtitle.isNotBlank()) {
+                            Text(
+                                text = currentSlide.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.accentSecondary,
+                            )
+                        }
+                        currentSlide.bullets.forEach { b ->
+                            Text(
+                                text = "• $b",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textPrimary,
+                            )
+                        }
+                        currentSlide.rightBullets.forEach { b ->
+                            Text(
+                                text = "• $b",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.textSecondary,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Slide Thumbnail Strip
+        LazyRow(
+            state = thumbListState,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            itemsIndexed(slideCards, key = { _, s -> s.slideNumber }) { idx, slide ->
+                val selected = idx == activeSlideIndex
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier
+                        .width(120.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) colors.accentPrimary.copy(alpha = 0.16f) else colors.card)
+                        .border(
+                            width = if (selected) 2.dp else 1.dp,
+                            color = if (selected) colors.accentSecondary else colors.border,
+                            shape = RoundedCornerShape(12.dp),
+                        )
+                        .clickable {
+                            activeSlideIndex = idx
+                            scope.launch { thumbListState.animateScrollToItem(idx) }
+                        }
+                        .padding(6.dp),
+                ) {
+                    Text(
+                        text = "${slide.slideNumber}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (selected) colors.accentSecondary else colors.textSecondary,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = slide.title,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable

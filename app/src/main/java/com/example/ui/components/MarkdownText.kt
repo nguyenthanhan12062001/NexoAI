@@ -58,6 +58,8 @@ private sealed interface MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock
     data class Paragraph(val text: String) : MdBlock
     data class Bullet(val text: String, val marker: String = "•") : MdBlock
+    data class Blockquote(val text: String) : MdBlock
+    data object Divider : MdBlock
     data class CodeBlock(val lang: String, val code: String) : MdBlock
     data class TableBlock(val headers: List<String>, val rows: List<List<String>>) : MdBlock
 }
@@ -85,7 +87,7 @@ fun MarkdownText(
     fun scaledSp(base: Float) = (base * scale).sp
 
     SelectionContainer(modifier = modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
             blocks.forEach { block ->
                 when (block) {
                     is MdBlock.Heading -> {
@@ -111,6 +113,7 @@ fun MarkdownText(
                             text = parseInlineStyles(block.text, colors.accentSecondary, colors.surfaceElevated),
                             style = style,
                             color = textColor,
+                            modifier = Modifier.padding(top = if (block.level <= 2) 2.dp else 0.dp),
                         )
                     }
                     is MdBlock.Paragraph -> {
@@ -119,7 +122,7 @@ fun MarkdownText(
                             style = MaterialTheme.typography.bodyLarge.copy(
                                 fontFamily = activeFamily,
                                 fontSize = scaledSp(15.5f),
-                                lineHeight = scaledSp(22.5f),
+                                lineHeight = scaledSp(23f),
                             ),
                             color = textColor,
                         )
@@ -128,7 +131,7 @@ fun MarkdownText(
                         val bodyStyle = MaterialTheme.typography.bodyLarge.copy(
                             fontFamily = activeFamily,
                             fontSize = scaledSp(15.5f),
-                            lineHeight = scaledSp(22.5f),
+                            lineHeight = scaledSp(23f),
                         )
                         Row(modifier = Modifier.fillMaxWidth()) {
                             Text(
@@ -146,13 +149,48 @@ fun MarkdownText(
                             )
                         }
                     }
+                    is MdBlock.Blockquote -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surfaceElevated.copy(alpha = 0.55f))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(3.dp)
+                                    .height(20.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.accentSecondary),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = parseInlineStyles(block.text, colors.accentSecondary, colors.surfaceElevated),
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontFamily = activeFamily,
+                                    fontSize = scaledSp(14.5f),
+                                    lineHeight = scaledSp(21f),
+                                ),
+                                color = colors.textSecondary,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    is MdBlock.Divider -> {
+                        HorizontalDivider(
+                            color = colors.border.copy(alpha = 0.7f),
+                            thickness = 0.8.dp,
+                            modifier = Modifier.padding(vertical = 2.dp),
+                        )
+                    }
                     is MdBlock.CodeBlock -> {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(colors.bg.copy(alpha = 0.85f))
-                                .border(1.dp, colors.border, RoundedCornerShape(12.dp)),
+                                .background(colors.surfaceSubtle)
+                                .border(1.dp, colors.border.copy(alpha = 0.85f), RoundedCornerShape(12.dp)),
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -160,20 +198,21 @@ fun MarkdownText(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(colors.surfaceElevated)
-                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                                    .padding(horizontal = 12.dp, vertical = 5.dp),
                             ) {
                                 Text(
-                                    text = block.lang.ifBlank { "code" },
+                                    text = block.lang.ifBlank { "code" }.uppercase(),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = colors.textSecondary,
+                                    color = colors.accentSecondary,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
                                 IconButton(
                                     onClick = { clipboard.setText(AnnotatedString(block.code)) },
-                                    modifier = Modifier.size(32.dp),
+                                    modifier = Modifier.size(34.dp),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.ContentCopy,
-                                        contentDescription = "Sao chép code",
+                                        contentDescription = "Copy code",
                                         tint = colors.textSecondary,
                                         modifier = Modifier.size(16.dp),
                                     )
@@ -188,7 +227,9 @@ fun MarkdownText(
                                 Text(
                                     text = block.code,
                                     fontFamily = NexoMonoFont,
-                                    style = MaterialTheme.typography.bodySmall,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        lineHeight = 19.sp,
+                                    ),
                                     color = textColor,
                                 )
                             }
@@ -199,14 +240,15 @@ fun MarkdownText(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(colors.card)
+                                .border(1.dp, colors.border.copy(alpha = 0.85f), RoundedCornerShape(12.dp))
                                 .horizontalScroll(scroll),
                         ) {
                             Row(
                                 modifier = Modifier
                                     .background(colors.surfaceElevated)
-                                    .padding(vertical = 8.dp, horizontal = 10.dp),
+                                    .padding(vertical = 8.dp, horizontal = 12.dp),
                             ) {
                                 block.headers.forEach { header ->
                                     Text(
@@ -215,15 +257,20 @@ fun MarkdownText(
                                         fontWeight = FontWeight.Bold,
                                         color = textColor,
                                         modifier = Modifier
-                                            .width(130.dp)
+                                            .width(132.dp)
                                             .padding(end = 8.dp),
                                     )
                                 }
                             }
-                            block.rows.forEach { row ->
-                                HorizontalDivider(color = colors.border, thickness = 0.6.dp)
+                            block.rows.forEachIndexed { rIdx, row ->
+                                HorizontalDivider(color = colors.border.copy(alpha = 0.65f), thickness = 0.6.dp)
                                 Row(
-                                    modifier = Modifier.padding(vertical = 7.dp, horizontal = 10.dp),
+                                    modifier = Modifier
+                                        .background(
+                                            if (rIdx % 2 == 1) colors.surfaceSubtle.copy(alpha = 0.65f)
+                                            else Color.Transparent,
+                                        )
+                                        .padding(vertical = 8.dp, horizontal = 12.dp),
                                 ) {
                                     block.headers.indices.forEach { idx ->
                                         Text(
@@ -231,7 +278,7 @@ fun MarkdownText(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = textColor,
                                             modifier = Modifier
-                                                .width(130.dp)
+                                                .width(132.dp)
                                                 .padding(end = 8.dp),
                                         )
                                     }
@@ -385,6 +432,20 @@ private fun parseMarkdownBlocks(input: String): List<MdBlock> {
                 }
             }
             trimmed.isEmpty() -> flushPara()
+            trimmed.matches(Regex("""^([-*_])\1{2,}$""")) -> {
+                flushPara()
+                blocks.add(MdBlock.Divider)
+            }
+            trimmed.startsWith(">") -> {
+                flushPara()
+                val quoteLines = mutableListOf<String>()
+                while (i < lines.size && lines[i].trim().startsWith(">")) {
+                    quoteLines.add(lines[i].trim().removePrefix(">").trim())
+                    i++
+                }
+                i--
+                blocks.add(MdBlock.Blockquote(quoteLines.joinToString("\n")))
+            }
             trimmed.startsWith("### ") -> {
                 flushPara()
                 blocks.add(MdBlock.Heading(3, trimmed.removePrefix("### ").trim()))

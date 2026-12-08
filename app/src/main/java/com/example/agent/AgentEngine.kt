@@ -27,9 +27,14 @@ import com.example.llm.ToolCallData
 import com.example.office.CliResult
 import com.example.office.OfficeCliExecutor
 import com.example.office.PdfEngine
+import com.example.tools.ExecutionStatus
+import com.example.tools.ToolExecutionContext
+import com.example.tools.ToolExecutionManager
+import com.example.tools.ToolRegistry
 import com.example.web.WebFetcher
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -88,6 +93,15 @@ data class ToolStepProgress(
     val status: ToolStepStatus,
     val detail: String = "",
     val touchedFiles: List<String> = emptyList(),
+    val startedAtMs: Long = System.currentTimeMillis(),
+    val durationMs: Long? = null,
+)
+
+data class PendingToolApproval(
+    val executionId: String,
+    val toolId: String,
+    val reason: String,
+    val summary: String,
 )
 
 data class StreamingTurnState(
@@ -104,6 +118,7 @@ data class StreamingTurnState(
     val toolSteps: List<ToolStepProgress> = emptyList(),
     val taskPlanGoal: String = "",
     val taskPlan: List<TaskPlanItem> = emptyList(),
+    val pendingApproval: PendingToolApproval? = null,
     val lastCachedTokens: Int = 0,
     val didCompactContext: Boolean = false,
     val estimatedPromptTokens: Int = 0,
@@ -121,13 +136,31 @@ class AgentEngine(
     private val webFetcher: WebFetcher,
     private val skillPluginRepository: SkillPluginRepository,
     private val httpClient: OkHttpClient,
+    private val toolRegistry: ToolRegistry,
+    private val toolExecutionManager: ToolExecutionManager,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
     private val _streamState = MutableStateFlow(StreamingTurnState())
     val streamState: StateFlow<StreamingTurnState> = _streamState.asStateFlow()
 
+    @Volatile
+    private var pendingApprovalDeferred: CompletableDeferred<Boolean>? = null
+
+    fun resolvePendingApproval(approved: Boolean) {
+        pendingApprovalDeferred?.complete(approved)
+    }
+
+    fun updateTaskPlan(goal: String, tasks: List<TaskPlanItem>) {
+        _streamState.value = _streamState.value.copy(
+            taskPlanGoal = goal,
+            taskPlan = tasks,
+        )
+    }
+
     fun cancelImmediately() {
+        pendingApprovalDeferred?.complete(false)
+        pendingApprovalDeferred = null
         _streamState.value = StreamingTurnState()
     }
 
@@ -379,14 +412,16 @@ class AgentEngine(
                     val results = coroutineScope {
                         preparedCalls.map { (tc, summary, runningStep) ->
                             async(Dispatchers.IO) {
-                                val execRes = executeSingleTool(tc, summary, workspace.id, workspaceDir)
+                                val execRes = executeSingleTool(tc, summary, sessionId, workspace.id, workspaceDir)
                                 stepMutex.withLock {
                                     val idx = accumulatedSteps.indexOfLast { it.id == runningStep.id }
                                     if (idx >= 0) {
-                                        accumulatedSteps[idx] = accumulatedSteps[idx].copy(
+                                        val prev = accumulatedSteps[idx]
+                                        accumulatedSteps[idx] = prev.copy(
                                             status = if (execRes.second) ToolStepStatus.DONE else ToolStepStatus.ERROR,
-                                            detail = execRes.first.lineSequence().firstOrNull().orEmpty().take(120),
+                                            detail = execRes.first.trim().take(600),
                                             touchedFiles = execRes.third,
+                                            durationMs = (System.currentTimeMillis() - prev.startedAtMs).coerceAtLeast(1L),
                                         )
                                     }
                                     _streamState.value = _streamState.value.copy(
@@ -436,7 +471,7 @@ class AgentEngine(
                         )
 
                         val (outputText, ok, touched) = withContext(Dispatchers.IO) {
-                            executeSingleTool(tc, rawArgSummary, workspace.id, workspaceDir)
+                            executeSingleTool(tc, rawArgSummary, sessionId, workspace.id, workspaceDir)
                         }
                         if (touched.isNotEmpty()) {
                             anyFileMutated = true
@@ -445,10 +480,12 @@ class AgentEngine(
 
                         val idx = accumulatedSteps.indexOfLast { it.id == stepId }
                         if (idx >= 0) {
-                            accumulatedSteps[idx] = accumulatedSteps[idx].copy(
+                            val prev = accumulatedSteps[idx]
+                            accumulatedSteps[idx] = prev.copy(
                                 status = if (ok) ToolStepStatus.DONE else ToolStepStatus.ERROR,
-                                detail = outputText.lineSequence().firstOrNull().orEmpty().take(120),
+                                detail = outputText.trim().take(600),
                                 touchedFiles = touched,
+                                durationMs = (System.currentTimeMillis() - prev.startedAtMs).coerceAtLeast(1L),
                             )
                         }
                         _streamState.value = _streamState.value.copy(
@@ -532,233 +569,55 @@ class AgentEngine(
     private suspend fun executeSingleTool(
         tc: ToolCallData,
         rawArgSummary: String,
+        sessionId: String,
         workspaceId: String,
         workspaceDir: File,
     ): Triple<String, Boolean, List<String>> {
-        return when (tc.name) {
-            "task_plan" -> executeTaskPlanTool(tc)
-            "memory_tool" -> executeMemoryTool(tc, workspaceId)
-            "web_fetch" -> executeWebFetchTool(tc, workspaceDir)
-            "plugin_call" -> executePluginTool(tc)
-            "office_cli" -> {
-                val cliRes = if (rawArgSummary.isNotBlank()) {
-                    officeCli.execute(rawArgSummary, workspaceDir)
-                } else {
-                    CliResult(1, "", "Empty command for office_cli")
-                }
-                val text = buildString {
-                    if (cliRes.stdout.isNotBlank()) appendLine(cliRes.stdout)
-                    if (cliRes.stderr.isNotBlank()) appendLine("[stderr] ${cliRes.stderr}")
-                    if (cliRes.touchedFiles.isNotEmpty()) {
-                        appendLine("[files_touched] ${cliRes.touchedFiles.joinToString { it.name }}")
-                    }
-                }.trim().ifBlank { "Exit code: ${cliRes.exitCode}" }
-                Triple(text, cliRes.exitCode == 0, cliRes.touchedFiles.map { it.name })
-            }
-            else -> Triple("Unsupported tool: ${tc.name}", false, emptyList())
-        }
-    }
-
-    private fun executeTaskPlanTool(tc: ToolCallData): Triple<String, Boolean, List<String>> {
-        val payload = runCatching { json.decodeFromString<TaskPlanPayload>(tc.argumentsJson) }.getOrNull()
-            ?: runCatching {
-                val obj = json.parseToJsonElement(tc.argumentsJson).jsonObject
-                val goal = obj["goal"]?.jsonPrimitive?.content.orEmpty()
-                val arr = obj["tasks"]?.jsonArray.orEmpty().mapIndexed { i, el ->
-                    val o = el.jsonObject
-                    TaskPlanItem(
-                        id = o["id"]?.jsonPrimitive?.content ?: "step_${i + 1}",
-                        title = o["title"]?.jsonPrimitive?.content ?: "Step ${i + 1}",
-                        status = o["status"]?.jsonPrimitive?.content ?: "pending",
-                    )
-                }
-                TaskPlanPayload(goal = goal, tasks = arr)
-            }.getOrNull()
-        if (payload == null || payload.tasks.isEmpty()) {
-            return Triple("Invalid task_plan arguments: provide 'goal' and non-empty 'tasks' array.", false, emptyList())
-        }
-        _streamState.value = _streamState.value.copy(
-            taskPlanGoal = payload.goal,
-            taskPlan = payload.tasks,
-        )
-        val doneCount = payload.tasks.count { it.status.equals("done", true) }
-        val formatted = buildString {
-            appendLine("Task plan updated ($doneCount/${payload.tasks.size} done): ${payload.goal}")
-            payload.tasks.forEach { t ->
-                val mark = when (t.status.lowercase()) {
-                    "done" -> "[x]"
-                    "in_progress" -> "[~]"
-                    else -> "[ ]"
-                }
-                appendLine("$mark ${t.id}: ${t.title}")
-            }
-        }.trim()
-        return Triple(formatted, true, emptyList())
-    }
-
-    private suspend fun executeWebFetchTool(
-        tc: ToolCallData,
-        workspaceDir: File,
-    ): Triple<String, Boolean, List<String>> {
-        val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
-        val url = obj?.get("url")?.jsonPrimitive?.content?.trim()
-            ?: extractCommandArg(tc)
-        val maxChars = obj?.get("max_chars")?.jsonPrimitive?.intOrNull ?: 18_000
-        val saveAs = obj?.get("save_as")?.jsonPrimitive?.content?.trim()?.takeIf { it.isNotEmpty() }
-        if (url.isBlank()) {
-            return Triple("Missing required 'url' argument for web_fetch.", false, emptyList())
-        }
-        val res = webFetcher.fetchUrl(
-            rawUrl = url,
-            maxChars = maxChars,
+        val ctx = ToolExecutionContext(
+            workspaceId = workspaceId,
             workspaceDir = workspaceDir,
-            saveAs = saveAs,
+            sessionId = sessionId,
+            approvalGranted = false,
+            context = context,
         )
-        return res.fold(
-            onSuccess = { fetched ->
-                val touched = listOfNotNull(fetched.savedFileName)
-                val out = buildString {
-                    appendLine("URL: ${fetched.finalUrl}")
-                    appendLine("Title: ${fetched.title}")
-                    if (!fetched.savedFileName.isNullOrBlank()) {
-                        appendLine("Saved to workspace: ${fetched.savedFileName} (${OfficeCliExecutor.formatBytes(fetched.savedBytes)}, ${fetched.mimeType})")
-                    }
-                    if (!fetched.warning.isNullOrBlank()) {
-                        appendLine("Warning: ${fetched.warning}")
-                    }
-                    appendLine()
-                    appendLine(fetched.content)
-                    if (touched.isNotEmpty()) {
-                        appendLine()
-                        appendLine("[files_touched] ${touched.joinToString()}")
-                    }
-                }.trim()
-                Triple(out, true, touched)
-            },
-            onFailure = { err ->
-                Triple("web_fetch error: ${err.message ?: err::class.simpleName}", false, emptyList())
-            },
-        )
+        var res = toolExecutionManager.execute(tc.name, tc.argumentsJson, ctx)
+        if (res.status == ExecutionStatus.WAITING_FOR_APPROVAL) {
+            val deferred = CompletableDeferred<Boolean>()
+            pendingApprovalDeferred?.cancel()
+            pendingApprovalDeferred = deferred
+            _streamState.value = _streamState.value.copy(
+                pendingApproval = PendingToolApproval(
+                    executionId = res.executionId,
+                    toolId = tc.name,
+                    reason = res.requiresApprovalReason ?: "Confirm tool operation",
+                    summary = rawArgSummary.ifBlank { tc.argumentsJson.take(140) },
+                ),
+            )
+            val approved = try {
+                deferred.await()
+            } finally {
+                pendingApprovalDeferred = null
+                _streamState.value = _streamState.value.copy(pendingApproval = null)
+            }
+            if (!approved) {
+                return Triple("User declined operation '${tc.name}': ${res.requiresApprovalReason}", false, emptyList())
+            }
+            res = toolExecutionManager.execute(tc.name, tc.argumentsJson, ctx.copy(approvalGranted = true))
+        }
+        val text = buildString {
+            if (res.output.isNotBlank()) appendLine(res.output)
+            if (!res.error.isNullOrBlank() && !res.output.contains(res.error)) {
+                appendLine("[error] ${res.error}")
+            }
+            if (res.touchedFiles.isNotEmpty()) {
+                appendLine("[files_touched] ${res.touchedFiles.joinToString()}")
+            }
+        }.trim().ifBlank { "Status: ${res.status.name}" }
+        return Triple(text, res.isSuccess, res.touchedFiles)
     }
 
-    private suspend fun executePluginTool(tc: ToolCallData): Triple<String, Boolean, List<String>> {
-        val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
-            ?: return Triple("Invalid JSON arguments for plugin_call.", false, emptyList())
-        val pluginId = obj["plugin_id"]?.jsonPrimitive?.content?.trim().orEmpty()
-        if (pluginId.isBlank()) {
-            return Triple("Missing required 'plugin_id' argument.", false, emptyList())
-        }
-        val plugin = skillPluginRepository.getPluginById(pluginId)
-            ?: return Triple("Plugin '$pluginId' not found.", false, emptyList())
-        if (!plugin.isEnabled) {
-            return Triple("Plugin '${plugin.name}' ($pluginId) is currently disabled by user.", false, emptyList())
-        }
-        if (plugin.baseUrl.isBlank()) {
-            return Triple("Plugin '${plugin.name}' has an empty baseUrl.", false, emptyList())
-        }
-
-        val mergedParams = LinkedHashMap<String, String>()
-        runCatching { json.parseToJsonElement(plugin.defaultParamsJson).jsonObject }.getOrNull()?.forEach { (k, v) ->
-            mergedParams[k] = (v as? JsonPrimitive)?.content ?: v.toString()
-        }
-        runCatching { obj["params"]?.jsonObject }.getOrNull()?.forEach { (k, v) ->
-            mergedParams[k] = (v as? JsonPrimitive)?.content ?: v.toString()
-        }
-
-        val usedInTemplate = HashSet<String>()
-        var targetUrl = plugin.baseUrl.trim()
-        val placeholderRegex = Regex("""\{\{([A-Za-z0-9_\-]+)\}\}""")
-        targetUrl = placeholderRegex.replace(targetUrl) { match ->
-            val key = match.groupValues[1]
-            val value = mergedParams[key].orEmpty()
-            usedInTemplate.add(key)
-            URLEncoder.encode(value, "UTF-8").replace("+", "%20")
-        }
-
-        val suffix = obj["path_suffix"]?.jsonPrimitive?.content?.trim().orEmpty()
-        if (suffix.isNotBlank()) {
-            targetUrl = targetUrl.trimEnd('/') + "/" + suffix.trimStart('/')
-        }
-
-        val parsedHttpUrl = targetUrl.toHttpUrlOrNull()
-            ?: return Triple("Invalid plugin URL resolved: $targetUrl", false, emptyList())
-
-        val method = plugin.method.trim().uppercase()
-        val urlBuilder = parsedHttpUrl.newBuilder()
-        if (method != "POST") {
-            for ((k, v) in mergedParams) {
-                if (k !in usedInTemplate && v.isNotBlank()) {
-                    urlBuilder.addQueryParameter(k, v)
-                }
-            }
-        }
-        val finalUrl = urlBuilder.build()
-
-        val reqBuilder = Request.Builder()
-            .url(finalUrl)
-            .header("User-Agent", "NexoAI-Android-Plugin/1.2")
-
-        runCatching { json.parseToJsonElement(plugin.headersJson).jsonObject }.getOrNull()?.forEach { (hk, hv) ->
-            val hVal = (hv as? JsonPrimitive)?.content ?: hv.toString()
-            if (hk.isNotBlank() && hVal.isNotBlank()) {
-                reqBuilder.header(hk, hVal)
-            }
-        }
-
-        if (method == "POST") {
-            val jsonBody = buildJsonObject {
-                for ((k, v) in mergedParams) {
-                    if (k !in usedInTemplate) {
-                        put(k, JsonPrimitive(v))
-                    }
-                }
-            }.toString()
-            reqBuilder.post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
-        } else {
-            reqBuilder.get()
-        }
-
-        return try {
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                val rawBody = resp.body?.string().orEmpty()
-                val clipped = if (rawBody.length > 12_000) rawBody.take(12_000) + "\n...[truncated]" else rawBody
-                val out = "Plugin '${plugin.name}' -> HTTP ${resp.code}\nURL: $finalUrl\n\n$clipped"
-                Triple(out.trim(), resp.isSuccessful, emptyList())
-            }
-        } catch (err: Throwable) {
-            Triple("Plugin '${plugin.name}' error: ${err.message ?: err::class.simpleName}", false, emptyList())
-        }
-    }
-
-    private fun isReadOnlyToolCall(tc: ToolCallData): Boolean = when (tc.name) {
-        "web_fetch" -> {
-            val saveAs = runCatching {
-                json.parseToJsonElement(tc.argumentsJson).jsonObject["save_as"]?.jsonPrimitive?.content
-            }.getOrNull()
-            saveAs.isNullOrBlank()
-        }
-        "memory_tool" -> {
-            val action = runCatching {
-                json.parseToJsonElement(tc.argumentsJson).jsonObject["action"]?.jsonPrimitive?.content?.lowercase()
-            }.getOrNull()
-            action == "search" || action == "list"
-        }
-        "office_cli" -> {
-            val tokens = OfficeCliExecutor.tokenize(extractCommandArg(tc))
-            val args = if (tokens.firstOrNull() in setOf("office", "office-oxide")) tokens.drop(1) else tokens
-            val sub = args.getOrNull(0)?.lowercase().orEmpty()
-            val sub2 = args.getOrNull(1)?.lowercase().orEmpty()
-            when (sub) {
-                "ls", "list", "info", "text", "read", "markdown", "md", "html", "ir", "search", "grep", "help", "compare", "diff" -> true
-                "xlsx" -> sub2 == "sheets" || sub2 == "read"
-                "pptx" -> sub2 == "slides" || sub2 == "read"
-                "pdf" -> sub2 == "info" || sub2 == "read" || sub2 == "search" || sub2 == "extract-blocks"
-                "batch" -> sub2 == "info"
-                else -> false
-            }
-        }
-        else -> false
-    }
+    private fun isReadOnlyToolCall(tc: ToolCallData): Boolean =
+        toolExecutionManager.isReadOnlyCall(tc.name, tc.argumentsJson)
 
     private fun summarizeToolCallArg(tc: ToolCallData): String = when (tc.name) {
         "task_plan" -> {
@@ -780,7 +639,21 @@ class AgentEngine(
             val suffix = obj?.get("path_suffix")?.jsonPrimitive?.content.orEmpty()
             "$pid $suffix".trim()
         }
-        else -> extractCommandArg(tc)
+        "office_cli" -> extractCommandArg(tc)
+        else -> {
+            val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
+            val action = obj?.get("action")?.jsonPrimitive?.content
+                ?: obj?.get("recipe")?.jsonPrimitive?.content
+                ?: obj?.get("goal")?.jsonPrimitive?.content
+                ?: ""
+            val file = obj?.get("file")?.jsonPrimitive?.content
+                ?: obj?.get("input_file")?.jsonPrimitive?.content
+                ?: obj?.get("source")?.jsonPrimitive?.content
+                ?: obj?.get("source_file")?.jsonPrimitive?.content
+                ?: obj?.get("table_name")?.jsonPrimitive?.content
+                ?: ""
+            listOf(tc.name, action, file).filter { it.isNotBlank() }.joinToString(" ").take(100)
+        }
     }
 
     private suspend fun buildDynamicTurnContext(
@@ -904,56 +777,9 @@ class AgentEngine(
                 appendLine("* ${chunk.fileName} [${chunk.sectionLabel}]: ${chunk.content.take(650)}")
             }
         }
+        appendLine()
+        appendLine(toolRegistry.buildDiscoveryCatalogText())
         append("[/NEXO_CONTEXT]")
-    }
-
-    private suspend fun executeMemoryTool(tc: ToolCallData, workspaceId: String): Triple<String, Boolean, List<String>> {
-        val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
-            ?: return Triple("Invalid JSON arguments for memory_tool", false, emptyList())
-        val action = obj["action"]?.jsonPrimitive?.content?.lowercase().orEmpty()
-        val scope = obj["scope"]?.jsonPrimitive?.content ?: "workspace"
-        val topic = obj["topic"]?.jsonPrimitive?.content.orEmpty()
-        val content = obj["content"]?.jsonPrimitive?.content.orEmpty()
-        val query = obj["query"]?.jsonPrimitive?.content.orEmpty()
-
-        return when (action) {
-            "save" -> {
-                if (content.isBlank()) {
-                    Triple("Cannot save empty memory content.", false, emptyList())
-                } else {
-                    val saved = memoryRepository.saveMemory(
-                        scope = scope,
-                        workspaceId = workspaceId,
-                        topic = topic.ifBlank { "Note" },
-                        content = content,
-                    )
-                    Triple("Saved memory [${saved.scope}] '${saved.topic}' (id=${saved.id})", true, emptyList())
-                }
-            }
-            "search" -> {
-                val hits = memoryRepository.searchMemories(workspaceId, query)
-                val out = if (hits.isEmpty()) "No matching memories." else hits.joinToString("\n") {
-                    "- [${it.scope}] (${it.id}) ${it.topic}: ${it.content}"
-                }
-                Triple(out, true, emptyList())
-            }
-            "list" -> {
-                val all = memoryRepository.getPromptMemories(workspaceId, limit = 25)
-                val out = if (all.isEmpty()) "No saved memories." else all.joinToString("\n") {
-                    "- [${it.scope}] (${it.id}) ${it.topic}: ${it.content}"
-                }
-                Triple(out, true, emptyList())
-            }
-            "delete" -> {
-                if (query.isBlank()) {
-                    Triple("Missing memory note ID in 'query'.", false, emptyList())
-                } else {
-                    memoryRepository.deleteMemory(query)
-                    Triple("Deleted memory $query", true, emptyList())
-                }
-            }
-            else -> Triple("Unknown memory_tool action: $action", false, emptyList())
-        }
     }
 
     private fun extractMemorySummary(tc: ToolCallData): String {
@@ -1146,10 +972,90 @@ class AgentEngine(
 === TOOL 4: `plugin_call` (parameters: `plugin_id`, optional `params` JSON object, optional `path_suffix`) ===
 - Call any enabled custom API Plugin listed in `[ACTIVE_PLUGINS]` using its exact `plugin_id`.
 
+=== TOOL ECOSYSTEM DISCOVERY ===
+You have access to NexoAI's modular Local Tool Ecosystem listed in `[ACTIVE_LOCAL_TOOL_ECOSYSTEM]` (which reflects live user enable/disable toggles & runtime availability):
+- Structured Office Tools: `excel_workbook_tool` (multi-sheet books, formulas, namedRanges, audit/recalc, inspect), `word_document_tool`, `pdf_document_tool` (including offline ML Kit OCR), `powerpoint_deck_tool`, `office_compare_tool`, `office_convert_tool`, plus unified `office_cli`.
+- Data Processing & Pipelines (no Python needed): `data_csv_json_tool` (inspect, stats, clean_missing, deduplicate, filter, sort, convert), `data_transform_tool` (Power Query multi-step pipelines + Room saved pipelines), `local_sql_tool` (import tables & parameterized SQL-like SELECT/WHERE/GROUP BY queries).
+- File Management & Versioning: `file_search_tool`, `file_metadata_tool`, `file_manage_tool` (sandboxed copy/move/zip/unzip/delete with user confirmation), `file_version_tool` (snapshots & safe rollback).
+- Automation, Workflows & Validation: `automation_pipeline_tool` (batch recipes & VBA `.bas` inspector), `workflow_run_tool` (multi-step DAG orchestrator with retries & checkpointing), `validation_tool` (post-edit integrity & formula audit), `web_fetch`, `memory_tool`, `plugin_call`, `task_plan`.
+- IMPORTANT: Prefer calling the specialized modular tool (`excel_workbook_tool`, `data_csv_json_tool`, `data_transform_tool`, `validation_tool`, `workflow_run_tool`, etc.) or `office_cli` directly to actually create/edit/analyze/verify files — never claim an action succeeded without executing the tool and checking its result. If a capability is unavailable on Android (e.g. direct VBA COM macro execution or legacy binary `.doc`/`.xls`/`.ppt` editing without JNI), state it honestly.
+
 === TOOL 5: `task_plan` (parameters: `goal`, `tasks` array of `{id, title, status: pending|in_progress|done}`) ===
 - AUTOMATIC TASK PLANNING: Whenever the user submits a long prompt (>250 chars), asks for 2+ deliverables, or requests multi-step analysis/document creation, call `task_plan` FIRST to publish your concise step-by-step plan, update task statuses as you progress, and mark all tasks `done` before delivering your final answer."""
 
         fun describeToolAction(toolName: String, rawCmd: String, langCode: String): String {
+            when (toolName) {
+                "excel_workbook_tool" -> return when (langCode) {
+                    "en" -> "Processing Excel workbook ($rawCmd)"
+                    "id" -> "Memproses buku kerja Excel ($rawCmd)"
+                    else -> "Đang xử lý bảng tính Excel ($rawCmd)"
+                }
+                "word_document_tool" -> return when (langCode) {
+                    "en" -> "Processing Word DOCX document"
+                    "id" -> "Memproses dokumen Word DOCX"
+                    else -> "Đang xử lý tài liệu Word DOCX"
+                }
+                "pdf_document_tool" -> return when (langCode) {
+                    "en" -> "Processing PDF / offline OCR"
+                    "id" -> "Memproses PDF / OCR offline"
+                    else -> "Đang xử lý PDF / OCR cục bộ"
+                }
+                "powerpoint_deck_tool" -> return when (langCode) {
+                    "en" -> "Building or reading PowerPoint slides"
+                    "id" -> "Membuat atau membaca slide PowerPoint"
+                    else -> "Đang xử lý bộ slide PowerPoint"
+                }
+                "office_compare_tool" -> return when (langCode) {
+                    "en" -> "Comparing document differences"
+                    "id" -> "Membandingkan perbedaan dokumen"
+                    else -> "Đang so sánh khác biệt tài liệu"
+                }
+                "office_convert_tool" -> return when (langCode) {
+                    "en" -> "Converting document format"
+                    "id" -> "Mengonversi format dokumen"
+                    else -> "Đang chuyển đổi định dạng tài liệu"
+                }
+                "data_csv_json_tool" -> return when (langCode) {
+                    "en" -> "Analyzing & cleaning tabular dataset"
+                    "id" -> "Menganalisis & membersihkan data tabel"
+                    else -> "Đang phân tích & làm sạch dữ liệu bảng"
+                }
+                "data_transform_tool" -> return when (langCode) {
+                    "en" -> "Running Power Query transformation pipeline"
+                    "id" -> "Menjalankan pipeline transformasi data"
+                    else -> "Đang chạy quy trình biến đổi dữ liệu"
+                }
+                "local_sql_tool" -> return when (langCode) {
+                    "en" -> "Querying local dataset table"
+                    "id" -> "Menjalankan kueri tabel data lokal"
+                    else -> "Đang truy vấn bảng dữ liệu cục bộ"
+                }
+                "file_search_tool", "file_metadata_tool" -> return when (langCode) {
+                    "en" -> "Inspecting workspace files"
+                    "id" -> "Memeriksa file workspace"
+                    else -> "Đang tìm kiếm & kiểm tra tệp workspace"
+                }
+                "file_manage_tool", "file_version_tool" -> return when (langCode) {
+                    "en" -> "Managing workspace files & versions"
+                    "id" -> "Mengelola file & versi workspace"
+                    else -> "Đang quản lý tệp & lịch sử phiên bản"
+                }
+                "automation_pipeline_tool" -> return when (langCode) {
+                    "en" -> "Running batch automation / VBA inspection"
+                    "id" -> "Menjalankan otomatisasi batch / inspeksi VBA"
+                    else -> "Đang chạy tự động hóa hàng loạt / kiểm tra VBA"
+                }
+                "workflow_run_tool" -> return when (langCode) {
+                    "en" -> "Orchestrating multi-step DAG workflow"
+                    "id" -> "Menjalankan alur kerja DAG bertahap"
+                    else -> "Đang điều phối quy trình nhiều bước"
+                }
+                "validation_tool" -> return when (langCode) {
+                    "en" -> "Validating document & formula integrity"
+                    "id" -> "Memvalidasi integritas dokumen & rumus"
+                    else -> "Đang kiểm tra tính toàn vẹn tài liệu & công thức"
+                }
+            }
             if (toolName == "task_plan") {
                 return when (langCode) {
                     "en" -> "Updating execution task plan"

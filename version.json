@@ -3,26 +3,35 @@
   "appId": "com.nexo.officeai",
   "appName": "NexoAI",
   "activeChannel": "stable",
-  "nextVersionCode": 7,
+  "nextVersionCode": 8,
   "stable": {
-    "versionName": "1.2.0",
-    "versionCode": 5,
+    "versionName": "1.3.0",
+    "versionCode": 7,
     "minSupportedVersionCode": 1,
-    "tag": "v1.2.0",
+    "tag": "v1.3.0",
     "releaseDate": "2026-12-08",
     "status": "released",
-    "releaseNotes": "NexoAI v1.2.0: Sửa triệt để lỗi font PDF tiếng Việt & bổ sung chế độ dịch/chỉnh sửa PDF giữ nguyên 100% bố cục, ảnh bìa và minh họa gốc; tính năng Scan ảnh từ Camera/Thư viện sang PDF A4; hệ thống Skills (.md/Markdown) & REST API Plugins; trình xem trước đa định dạng nâng cấp (zoom ảnh, bảng XLSX/CSV tương tác nhiều sheet, PDF jump/zoom, code đánh số dòng)."
+    "releaseNotes": "NexoAI v1.3.0: Nâng cấp toàn diện giao diện Material 3 & Trải nghiệm Agent Activity Center, thiết kế lại màn hình Quản lý tài liệu (List/Grid view, phân nhóm thời gian), nâng cấp Office Preview (Zoom bảng Excel, điều hướng slide PowerPoint, điều hướng trang PDF), cài đặt 9 danh mục & tổng quan Bảo mật/Quyền."
   },
   "beta": {
-    "versionName": "1.2.0-beta.1",
-    "versionCode": 6,
+    "versionName": "1.3.0-beta.1",
+    "versionCode": 8,
     "minSupportedVersionCode": 1,
-    "tag": "v1.2.0-beta.1",
+    "tag": "v1.3.0-beta.1",
     "releaseDate": "2026-12-08",
     "status": "standby",
-    "releaseNotes": "Nhánh Beta sẵn sàng cho các bản thử nghiệm sau v1.2.0."
+    "releaseNotes": "Nhánh Beta sẵn sàng cho các bản thử nghiệm sau v1.3.0."
   },
   "history": [
+    {
+      "channel": "stable",
+      "versionName": "1.3.0",
+      "versionCode": 7,
+      "minSupportedVersionCode": 1,
+      "tag": "v1.3.0",
+      "releaseDate": "2026-12-08",
+      "releaseNotes": "NexoAI v1.3.0: Nâng cấp toàn diện giao diện Material 3 & Trải nghiệm Agent Activity Center, thiết kế lại màn hình Quản lý tài liệu (List/Grid view, phân nhóm thời gian), nâng cấp Office Preview (Zoom bảng Excel, điều hướng slide PowerPoint, điều hướng trang PDF), cài đặt 9 danh mục & tổng quan Bảo mật/Quyền."
+    },
     {
       "channel": "stable",
       "versionName": "1.2.0",

@@ -2,8 +2,12 @@ package com.example
 
 import android.app.Application
 import com.example.agent.AgentEngine
+import com.example.agent.WorkflowOrchestrator
+import com.example.automation.AutomationEngine
 import com.example.data.ChatRepository
+import com.example.data.DataTransformationEngine
 import com.example.data.DocumentRagRepository
+import com.example.data.FileVersionRepository
 import com.example.data.MemoryRepository
 import com.example.data.SettingsRepository
 import com.example.data.SkillPluginRepository
@@ -14,6 +18,9 @@ import com.example.llm.KiloCatalogService
 import com.example.llm.OpenAiCompatClient
 import com.example.office.OfficeCliExecutor
 import com.example.office.PdfEngine
+import com.example.tools.BuiltinToolRegistrar
+import com.example.tools.ToolExecutionManager
+import com.example.tools.ToolRegistry
 import com.example.update.AppUpdater
 import com.example.web.WebFetcher
 import kotlinx.coroutines.CoroutineScope
@@ -42,6 +49,18 @@ class NexoApp : Application() {
         private set
     lateinit var documentRagRepository: DocumentRagRepository
         private set
+    lateinit var fileVersionRepository: FileVersionRepository
+        private set
+    lateinit var dataTransformationEngine: DataTransformationEngine
+        private set
+    lateinit var automationEngine: AutomationEngine
+        private set
+    lateinit var toolRegistry: ToolRegistry
+        private set
+    lateinit var toolExecutionManager: ToolExecutionManager
+        private set
+    lateinit var workflowOrchestrator: WorkflowOrchestrator
+        private set
     lateinit var okHttpClient: OkHttpClient
         private set
     lateinit var kiloCatalogService: KiloCatalogService
@@ -57,9 +76,10 @@ class NexoApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        PdfEngine.ensureInitialized(this)
+        runCatching { PdfEngine.ensureInitialized(this) }
 
         database = AppDatabase.getInstance(this)
+        val ecosystemDao = database.toolEcosystemDao()
         settingsRepository = SettingsRepository(this)
         workspaceRepository = WorkspaceRepository(
             context = this,
@@ -86,11 +106,19 @@ class NexoApp : Application() {
             .writeTimeout(60, TimeUnit.SECONDS)
             .build()
 
-        kiloCatalogService = KiloCatalogService(okHttpClient)
-        val openAiClient = OpenAiCompatClient(okHttpClient)
-        val fallbackManager = FallbackManager(openAiClient)
-        officeCliExecutor = OfficeCliExecutor(this)
+        fileVersionRepository = FileVersionRepository(this, ecosystemDao)
+        officeCliExecutor = OfficeCliExecutor(this, fileVersionRepository)
         webFetcher = WebFetcher(okHttpClient)
+        dataTransformationEngine = DataTransformationEngine(ecosystemDao, fileVersionRepository)
+        automationEngine = AutomationEngine(this, dataTransformationEngine, fileVersionRepository)
+
+        toolRegistry = ToolRegistry(ecosystemDao)
+        toolExecutionManager = ToolExecutionManager(toolRegistry, ecosystemDao)
+        workflowOrchestrator = WorkflowOrchestrator(ecosystemDao, toolExecutionManager)
+
+        kiloCatalogService = KiloCatalogService(okHttpClient)
+        val openAiClient = OpenAiCompatClient(okHttpClient, toolRegistry)
+        val fallbackManager = FallbackManager(openAiClient)
         documentRagRepository = DocumentRagRepository(
             chunkDao = database.documentChunkDao(),
             workspaceRepository = workspaceRepository,
@@ -110,6 +138,23 @@ class NexoApp : Application() {
             webFetcher = webFetcher,
             skillPluginRepository = skillPluginRepository,
             httpClient = okHttpClient,
+            toolRegistry = toolRegistry,
+            toolExecutionManager = toolExecutionManager,
+        )
+
+        BuiltinToolRegistrar.registerAll(
+            registry = toolRegistry,
+            appContext = this,
+            officeCli = officeCliExecutor,
+            memoryRepository = memoryRepository,
+            webFetcher = webFetcher,
+            skillPluginRepository = skillPluginRepository,
+            httpClient = okHttpClient,
+            fileVersionRepository = fileVersionRepository,
+            dataTransformationEngine = dataTransformationEngine,
+            automationEngine = automationEngine,
+            workflowOrchestratorProvider = { workflowOrchestrator },
+            onTaskPlanUpdated = { goal, tasks -> agentEngine.updateTaskPlan(goal, tasks) },
         )
     }
 }

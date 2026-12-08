@@ -1,6 +1,7 @@
 package com.example.llm
 
 import com.example.data.AppSettings
+import com.example.tools.ToolRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,7 +33,10 @@ import java.io.IOException
 import java.net.SocketTimeoutException
 import java.util.UUID
 
-class OpenAiCompatClient(private val httpClient: OkHttpClient) {
+class OpenAiCompatClient(
+    private val httpClient: OkHttpClient,
+    private val toolRegistry: ToolRegistry? = null,
+) {
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
     private val mediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -370,11 +374,21 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
             }
             put("contents", contentsArray)
             if (includeOfficeCliTool) {
-                putJsonArray("tools") {
-                    add(
-                        buildJsonObject {
-                            putJsonArray("functionDeclarations") {
-                                add(
+                val dynamicGeminiDecls = toolRegistry?.buildGeminiFunctionDeclarations()?.takeIf { it.isNotEmpty() }
+                if (dynamicGeminiDecls != null) {
+                    putJsonArray("tools") {
+                        add(
+                            buildJsonObject {
+                                put("functionDeclarations", dynamicGeminiDecls)
+                            },
+                        )
+                    }
+                } else {
+                    putJsonArray("tools") {
+                        add(
+                            buildJsonObject {
+                                putJsonArray("functionDeclarations") {
+                                    add(
                                     buildJsonObject {
                                         put("name", "office_cli")
                                         put(
@@ -521,9 +535,10 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
                                         }
                                     },
                                 )
-                            }
-                        },
-                    )
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -730,9 +745,13 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
             }
         }
         if (includeOfficeCliTool) {
-            putJsonArray("tools") {
-                add(
-                    buildJsonObject {
+            val dynamicOpenAiTools = toolRegistry?.buildOpenAiToolsJson()?.takeIf { it.isNotEmpty() }
+            if (dynamicOpenAiTools != null) {
+                put("tools", dynamicOpenAiTools)
+            } else {
+                putJsonArray("tools") {
+                    add(
+                        buildJsonObject {
                         put("type", "function")
                         putJsonObject("function") {
                             put("name", "office_cli")
@@ -894,8 +913,9 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
                                 putJsonArray("required") { add(JsonPrimitive("tasks")) }
                             }
                         }
-                    },
-                )
+                        },
+                    )
+                }
             }
             put("tool_choice", "auto")
         }

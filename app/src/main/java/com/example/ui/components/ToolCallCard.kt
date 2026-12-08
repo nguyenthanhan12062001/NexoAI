@@ -2,10 +2,12 @@ package com.example.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Build
@@ -28,10 +31,12 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -58,6 +63,11 @@ import com.example.ui.theme.NexoDanger
 import com.example.ui.theme.NexoMonoFont
 import com.example.ui.theme.NexoSuccess
 
+private fun formatDurationCompact(ms: Long): String = when {
+    ms < 1000L -> "${ms} ms"
+    else -> String.format(java.util.Locale.US, "%.1f s", ms / 1000.0)
+}
+
 @Composable
 fun ThinkingBlock(
     thinkingText: String,
@@ -72,12 +82,12 @@ fun ThinkingBlock(
     Column(
         modifier = modifier
             .then(if (expanded) Modifier.fillMaxWidth() else Modifier.wrapContentWidth())
-            .animateContentSize()
+            .animateContentSize(tween(220))
             .clip(RoundedCornerShape(14.dp))
-            .background(colors.surfaceElevated.copy(alpha = 0.72f))
-            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+            .background(colors.card)
+            .border(1.dp, colors.border.copy(alpha = 0.85f), RoundedCornerShape(14.dp))
             .clickable { expanded = !expanded }
-            .padding(horizontal = 11.dp, vertical = 7.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -87,13 +97,14 @@ fun ThinkingBlock(
                 imageVector = Icons.Rounded.Psychology,
                 contentDescription = strings.thinkingDone,
                 tint = colors.accentSecondary,
-                modifier = Modifier.size(15.dp),
+                modifier = Modifier.size(16.dp),
             )
             Spacer(Modifier.width(6.dp))
             Text(
                 text = if (isLive) strings.thinkingLive else strings.thinkingDone,
                 style = MaterialTheme.typography.labelMedium,
                 color = colors.textSecondary,
+                fontWeight = FontWeight.Medium,
                 modifier = if (expanded) Modifier.weight(1f) else Modifier,
             )
             if (isLive) {
@@ -119,7 +130,7 @@ fun ThinkingBlock(
                 style = MaterialTheme.typography.bodySmall.copy(
                     fontFamily = chatTypo.fontFamily,
                     fontSize = (12.5f * chatTypo.fontScale).sp,
-                    lineHeight = (17.5f * chatTypo.fontScale).sp,
+                    lineHeight = (18f * chatTypo.fontScale).sp,
                 ),
                 color = colors.textSecondary,
                 modifier = Modifier.padding(top = 8.dp),
@@ -138,78 +149,192 @@ fun LiveToolTimelineCard(
     if (steps.isEmpty()) return
     val colors = LocalNexoColors.current
     val strings = LocalAppStrings.current
+    val doneCount = steps.count { it.status == ToolStepStatus.DONE }
+    val errorCount = steps.count { it.status == ToolStepStatus.ERROR }
+    val allFinished = steps.none { it.status == ToolStepStatus.RUNNING }
+    val progress = ((doneCount + errorCount).toFloat() / steps.size.coerceAtLeast(1)).coerceIn(0f, 1f)
+    val allTouchedFiles = remember(steps) { steps.flatMap { it.touchedFiles }.distinct() }
 
     Column(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(colors.surface)
-            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+            .animateContentSize(tween(220))
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.card)
+            .border(1.dp, colors.border, RoundedCornerShape(16.dp))
             .padding(12.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(
-                imageVector = Icons.Rounded.Build,
-                contentDescription = null,
-                tint = colors.accentSecondary,
-                modifier = Modifier.size(16.dp),
-            )
-            Spacer(Modifier.width(6.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .background(colors.accentPrimary.copy(alpha = 0.14f)),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Build,
+                    contentDescription = null,
+                    tint = colors.accentSecondary,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+            Spacer(Modifier.width(8.dp))
             Text(
                 text = strings.runningStepsTitle(steps.size),
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelLarge,
                 color = colors.textPrimary,
                 fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "${doneCount + errorCount}/${steps.size}",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (errorCount > 0) NexoDanger else if (allFinished) NexoSuccess else colors.accentSecondary,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(
+                        (if (errorCount > 0) NexoDanger else if (allFinished) NexoSuccess else colors.accentPrimary)
+                            .copy(alpha = 0.14f),
+                    )
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
             )
         }
 
+        LinearProgressIndicator(
+            progress = { progress },
+            color = if (errorCount > 0) NexoDanger else if (allFinished) NexoSuccess else colors.accentSecondary,
+            trackColor = colors.surfaceElevated,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(CircleShape),
+        )
+
         steps.forEach { step ->
+            var stepExpanded by remember(step.id) { mutableStateOf(false) }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(colors.surfaceElevated.copy(alpha = 0.55f))
+                    .animateContentSize(tween(180))
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surfaceElevated.copy(alpha = 0.6f))
+                    .clickable(enabled = step.detail.isNotBlank()) { stepExpanded = !stepExpanded }
                     .padding(horizontal = 10.dp, vertical = 8.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     when (step.status) {
                         ToolStepStatus.RUNNING -> CircularProgressIndicator(
                             strokeWidth = 2.dp,
-                            modifier = Modifier.size(15.dp),
+                            modifier = Modifier.size(16.dp),
                             color = colors.accentSecondary,
                         )
                         ToolStepStatus.DONE -> Icon(
                             imageVector = Icons.Rounded.CheckCircle,
-                            contentDescription = null,
+                            contentDescription = "Done",
                             tint = NexoSuccess,
                             modifier = Modifier.size(16.dp),
                         )
                         ToolStepStatus.ERROR -> Icon(
                             imageVector = Icons.Rounded.ErrorOutline,
-                            contentDescription = null,
+                            contentDescription = "Error",
                             tint = NexoDanger,
                             modifier = Modifier.size(16.dp),
                         )
                     }
                     Spacer(Modifier.width(8.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = step.humanTitle,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = colors.textPrimary,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = step.command,
-                            fontFamily = NexoMonoFont,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.textSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = step.humanTitle,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.textPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            Text(
+                                text = step.toolName,
+                                fontFamily = NexoMonoFont,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.accentSecondary,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(colors.accentPrimary.copy(alpha = 0.14f))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp),
+                            )
+                        }
+                        if (step.command.isNotBlank()) {
+                            Text(
+                                text = step.command,
+                                fontFamily = NexoMonoFont,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    step.durationMs?.let { dur ->
+                        Spacer(Modifier.width(6.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(colors.bg.copy(alpha = 0.55f))
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Schedule,
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(11.dp),
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text(
+                                text = formatDurationCompact(dur),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textSecondary,
+                            )
+                        }
+                    }
+
+                    if (step.detail.isNotBlank()) {
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            imageVector = if (stepExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = if (stepExpanded) strings.collapseOutputLabel else strings.expandOutputLabel,
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
+
+                AnimatedVisibility(visible = stepExpanded && step.detail.isNotBlank()) {
+                    Text(
+                        text = step.detail,
+                        fontFamily = NexoMonoFont,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textSecondary,
+                        modifier = Modifier
+                            .padding(top = 6.dp)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.bg.copy(alpha = 0.65f))
+                            .padding(8.dp),
+                    )
+                }
+
                 if (step.touchedFiles.isNotEmpty()) {
                     Spacer(Modifier.height(6.dp))
                     FlowRow(
@@ -239,6 +364,31 @@ fun LiveToolTimelineCard(
                 }
             }
         }
+
+        if (allFinished && allTouchedFiles.isNotEmpty()) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(NexoSuccess.copy(alpha = 0.1f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = null,
+                    tint = NexoSuccess,
+                    modifier = Modifier.size(15.dp),
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = strings.toolSummaryCompletedFormat(allTouchedFiles.size),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = NexoSuccess,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
     }
 }
 
@@ -255,7 +405,7 @@ fun OfficeCliToolCard(
     val colors = LocalNexoColors.current
     val strings = LocalAppStrings.current
     var expanded by remember { mutableStateOf(false) }
-    val isError = output?.startsWith("Error:") == true || output?.contains("[stderr]") == true
+    val isError = output?.startsWith("Error:") == true || output?.contains("[stderr]") == true || output?.contains("[error]") == true
 
     val touchedFiles = remember(output) {
         val marker = "[files_touched] "
@@ -266,9 +416,10 @@ fun OfficeCliToolCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .animateContentSize(tween(200))
             .clip(RoundedCornerShape(14.dp))
-            .background(colors.surface)
-            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
+            .background(colors.card)
+            .border(1.dp, colors.border.copy(alpha = 0.85f), RoundedCornerShape(14.dp))
             .clickable { if (output != null) expanded = !expanded }
             .padding(12.dp),
     ) {
@@ -327,7 +478,7 @@ fun OfficeCliToolCard(
                 Spacer(Modifier.width(4.dp))
                 Icon(
                     imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                    contentDescription = null,
+                    contentDescription = if (expanded) strings.collapseOutputLabel else strings.expandOutputLabel,
                     tint = colors.textSecondary,
                     modifier = Modifier.size(18.dp),
                 )
@@ -390,14 +541,16 @@ fun TaskPlanCard(
     val colors = LocalNexoColors.current
     val strings = LocalAppStrings.current
     val doneCount = tasks.count { it.status.equals("done", true) }
+    val progress = (doneCount.toFloat() / tasks.size.coerceAtLeast(1)).coerceIn(0f, 1f)
 
     Column(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(colors.surface)
-            .border(1.dp, colors.accentPrimary.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .animateContentSize(tween(200))
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.card)
+            .border(1.dp, colors.accentPrimary.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
             .padding(12.dp)
             .testTag("task_plan_card"),
     ) {
@@ -428,7 +581,7 @@ fun TaskPlanCard(
                 color = if (doneCount == tasks.size) NexoSuccess else colors.accentSecondary,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(99.dp))
+                    .clip(CircleShape)
                     .background(
                         if (doneCount == tasks.size) NexoSuccess.copy(alpha = 0.14f)
                         else colors.accentPrimary.copy(alpha = 0.14f),
@@ -436,6 +589,16 @@ fun TaskPlanCard(
                     .padding(horizontal = 8.dp, vertical = 3.dp),
             )
         }
+
+        LinearProgressIndicator(
+            progress = { progress },
+            color = if (doneCount == tasks.size) NexoSuccess else colors.accentSecondary,
+            trackColor = colors.surfaceElevated,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(CircleShape),
+        )
 
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             tasks.forEach { item ->
@@ -447,7 +610,7 @@ fun TaskPlanCard(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(
-                            if (isRunning) colors.accentPrimary.copy(alpha = 0.08f)
+                            if (isRunning) colors.accentPrimary.copy(alpha = 0.10f)
                             else colors.surfaceElevated.copy(alpha = 0.55f),
                         )
                         .padding(horizontal = 10.dp, vertical = 7.dp),
