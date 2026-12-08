@@ -73,6 +73,65 @@ class SkillPluginRepository(
                 isBuiltIn = true,
                 updatedAt = now - 2,
             ),
+            SkillEntity(
+                id = "builtin_task_planner",
+                name = "Auto Task Planner & Self-Verifier",
+                description = "Tự động phân rã yêu cầu dài hoặc đa bước thành danh sách task rõ ràng qua tool `task_plan` và kiểm tra kết quả.",
+                promptInstructions = """
+                    Khi người dùng gửi prompt dài, có từ 2 yêu cầu trở lên, hoặc cần phối hợp đọc tài liệu + tính toán + xuất file:
+                    1. Gọi ngay tool `task_plan` ở lượt đầu tiên để công bố mục tiêu (`goal`) và 3–6 bước ngắn gọn (mỗi bước có `id`, `title`, `status`).
+                    2. Cập nhật `task_plan` chuyển bước đang chạy sang `in_progress` và bước hoàn thành sang `done`.
+                    3. Trước khi kết luận, tự kiểm tra lại file đã tạo (vd: `office xlsx audit --recalc` hoặc `office markdown`) để đảm bảo không còn lỗi hay bước nào bỏ sót.
+                """.trimIndent(),
+                triggerHint = "kế hoạch, nhiều bước, phức tạp, quy trình, phân tích toàn diện, prompt dài",
+                isEnabled = true,
+                isBuiltIn = true,
+                updatedAt = now - 3,
+            ),
+            SkillEntity(
+                id = "builtin_multisheet_excel",
+                name = "Multi-Sheet Excel & Financial Architect",
+                description = "Thiết kế workbook Excel nhiều sheet chuẩn tài chính với công thức chéo sheet, dropdown, cảnh báo màu và biểu đồ.",
+                promptInstructions = """
+                    Khi tạo file Excel chuyên sâu hoặc báo cáo nhiều sheet:
+                    - Thiết kế tách lớp rõ ràng: sheet `DanhMuc` (tham số/mã), sheet `DuLieu` / `GiaoDich` (nhập liệu chi tiết), và sheet `TongHop` / `Dashboard` (tổng hợp bằng `SUMIFS`, `COUNTIFS`, `XLOOKUP`/`VLOOKUP`, `INDEX/MATCH`, `SUMPRODUCT`, `EDATE`).
+                    - Dùng `titleBanner`, `subtitle`, `tabColor`, `formats` (`vnd`, `usd`, `percent`, `date`, `decimal`), `colWidths`, `validations` dropdown, `alerts` tô đỏ cảnh báo, và `chart` (`bar`/`line`/`pie`) trong `office xlsx create-book`.
+                    - Đặt dòng `Tổng cộng` ở cuối dùng công thức động thay vì cộng tay, và luôn chạy `office xlsx audit "<file>.xlsx" --recalc`.
+                """.trimIndent(),
+                triggerHint = "nhiều sheet, multi-sheet, tài chính, ngân sách, tồn kho, doanh thu, dashboard excel, biểu đồ",
+                isEnabled = true,
+                isBuiltIn = true,
+                updatedAt = now - 4,
+            ),
+            SkillEntity(
+                id = "builtin_executive_designer",
+                name = "Executive Word & Slide Designer",
+                description = "Trình bày báo cáo Word và slide PowerPoint có cấu trúc KPI, callout, bảng chuẩn và bố cục timeline.",
+                promptInstructions = """
+                    Khi soạn báo cáo hoặc thuyết trình chuyên nghiệp:
+                    - Với Word (`office docx create --preset report|official|contract`): mở đầu bằng dải KPI `[[KPI: giá trị | nhãn || ...]]`, dùng hộp nhấn mạnh `> Lưu ý quan trọng`, bảng Markdown có số liệu rõ ràng, danh sách `1. 2. 3.` và ngắt trang `[pagebreak]` khi sang chương mới.
+                    - Với PowerPoint (`office pptx create --theme navy|minimal|dark|emerald|warm`): slide 1 dùng `[cover]`, xen kẽ `[KPI: ... | ...]`, `::steps` (quy trình 2–5 bước), `::left` / `::right` so sánh 2 cột, và bảng Native Table. Giữ mỗi bullet súc tích dưới 14 từ.
+                """.trimIndent(),
+                triggerHint = "báo cáo đẹp, word đẹp, slide đẹp, powerpoint, thuyết trình, đề xuất, proposal",
+                isEnabled = true,
+                isBuiltIn = true,
+                updatedAt = now - 5,
+            ),
+            SkillEntity(
+                id = "builtin_research_ocr_synthesizer",
+                name = "OCR, Web & Research Synthesizer",
+                description = "Đọc PDF scan hoặc ảnh chụp ngoại tuyến bằng OCR, kết hợp web_fetch và trích dẫn đúng trang/sheet.",
+                promptInstructions = """
+                    Khi xử lý ảnh chụp tài liệu, PDF không có lớp text, hoặc tổng hợp nghiên cứu:
+                    - Chạy `office ocr "<ảnh hoặc file.pdf>"` (hoặc `office pdf ocr "<file.pdf>"`) để trích xuất chữ hoàn toàn offline trên thiết bị.
+                    - Với thông tin cần tra cứu mới hoặc tải ảnh minh họa từ web, dùng `web_fetch` (có thể thêm `save_as` để chèn trực tiếp vào DOCX/PPTX).
+                    - Luôn gắn nguồn trích dẫn bấm được `[ten_file.pdf#p2]` hoặc `[ten_file.xlsx!TenSheet]` cho mọi con số quan trọng.
+                """.trimIndent(),
+                triggerHint = "ocr, ảnh scan, pdf scan, nghiên cứu, tổng hợp nguồn, trích dẫn, web",
+                isEnabled = true,
+                isBuiltIn = true,
+                updatedAt = now - 6,
+            ),
         )
 
         val defaultPlugins = listOf(

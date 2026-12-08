@@ -1,7 +1,10 @@
 package com.example.office
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import org.w3c.dom.Element
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
@@ -128,6 +131,58 @@ object PptxProEngine {
             val subtitle: String,
             val bullets: List<String>,
         ) : SlideLayout()
+        data class ImageSlide(
+            val title: String,
+            val subtitle: String,
+            val imagePath: String,
+            val caption: String,
+            val bullets: List<String>,
+        ) : SlideLayout()
+        data class StepsSlide(
+            val title: String,
+            val subtitle: String,
+            val steps: List<Pair<String, String>>,
+        ) : SlideLayout()
+    }
+
+    private data class PptxImagePayload(
+        val ext: String,
+        val mime: String,
+        val bytes: ByteArray,
+        val widthPx: Int,
+        val heightPx: Int,
+    )
+
+    private fun decodePptxImage(file: File): PptxImagePayload? {
+        if (!file.exists() || !file.isFile) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w <= 0 || h <= 0) return null
+        return when (file.extension.lowercase()) {
+            "png" -> PptxImagePayload("png", "image/png", file.readBytes(), w, h)
+            "jpg", "jpeg" -> PptxImagePayload("jpg", "image/jpeg", file.readBytes(), w, h)
+            else -> {
+                val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return null
+                try {
+                    val baos = ByteArrayOutputStream()
+                    bmp.compress(Bitmap.CompressFormat.PNG, 95, baos)
+                    PptxImagePayload("png", "image/png", baos.toByteArray(), bmp.width, bmp.height)
+                } finally {
+                    bmp.recycle()
+                }
+            }
+        }
+    }
+
+    private fun resolveWorkspaceImage(workspaceDir: File?, rawPath: String): File? {
+        val dir = workspaceDir ?: return null
+        val clean = rawPath.trim().removePrefix("./")
+        val target = runCatching { File(dir, clean).canonicalFile }.getOrNull() ?: return null
+        val base = runCatching { dir.canonicalFile }.getOrNull() ?: return null
+        if (target != base && !target.path.startsWith(base.path + File.separator)) return null
+        return target.takeIf { it.exists() && it.isFile }
     }
 
     fun createProPptx(
@@ -135,6 +190,7 @@ object PptxProEngine {
         outFile: File,
         themeId: String = "navy",
         footerLabel: String = "NexoAI Presentation",
+        workspaceDir: File? = null,
     ): Int {
         val theme = THEMES[themeId.lowercase()] ?: THEMES.getValue("navy")
         val rawBlocks = markdown.split(Regex("""(?m)^---\s*$"""))
@@ -148,10 +204,29 @@ object PptxProEngine {
         val slideOverrides = StringBuilder()
         val sldIdLst = StringBuilder()
         val presRels = StringBuilder()
+        val imgExts = HashSet<String>()
+        val mediaRoot = workspaceDir ?: outFile.parentFile
 
         slides.forEachIndexed { idx, layout ->
             val num = idx + 1
-            val xml = renderSlideXml(num, slides.size, layout, theme, footerLabel)
+            var slideImgPayload: PptxImagePayload? = null
+            if (layout is SlideLayout.ImageSlide) {
+                val imgFile = resolveWorkspaceImage(mediaRoot, layout.imagePath)
+                if (imgFile != null) {
+                    slideImgPayload = decodePptxImage(imgFile)
+                    if (slideImgPayload != null) {
+                        val mediaName = "slide_${num}_img.${slideImgPayload.ext}"
+                        entries["ppt/media/$mediaName"] = slideImgPayload.bytes
+                        entries["ppt/slides/_rels/slide$num.xml.rels"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/$mediaName"/>
+</Relationships>""".toByteArray(Charsets.UTF_8)
+                        imgExts.add(slideImgPayload.ext)
+                    }
+                }
+            }
+
+            val xml = renderSlideXml(num, slides.size, layout, theme, footerLabel, slideImgPayload)
             entries["ppt/slides/slide$num.xml"] = xml.toByteArray(Charsets.UTF_8)
             slideOverrides.append(
                 """<Override PartName="/ppt/slides/slide$num.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>""",
@@ -163,10 +238,16 @@ object PptxProEngine {
             )
         }
 
+        val mediaDefaults = imgExts.joinToString("\n  ") { ext ->
+            val mime = if (ext == "png") "image/png" else "image/jpeg"
+            """<Default Extension="$ext" ContentType="$mime"/>"""
+        }
+
         entries["[Content_Types].xml"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
+  $mediaDefaults
   <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
   $slideOverrides
 </Types>""".toByteArray(Charsets.UTF_8)
@@ -190,6 +271,77 @@ object PptxProEngine {
 
         writeZip(outFile, entries)
         return slides.size
+    }
+
+    fun addImageToPptx(
+        pptxFile: File,
+        slideNumber: Int,
+        imageFile: File,
+        xCm: Float = 17.5f,
+        yCm: Float = 4.2f,
+        widthCm: Float = 11.5f,
+    ) {
+        val payload = decodePptxImage(imageFile)
+            ?: throw IllegalArgumentException("Không thể đọc tệp ảnh: ${imageFile.name}")
+
+        val entries = LinkedHashMap<String, ByteArray>()
+        ZipInputStream(pptxFile.inputStream().buffered()).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory) entries[entry.name] = zis.readBytes()
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+
+        val slidePath = "ppt/slides/slide$slideNumber.xml"
+        val slideXml = entries[slidePath]?.toString(Charsets.UTF_8)
+            ?: throw IllegalArgumentException("Không tìm thấy Slide $slideNumber trong ${pptxFile.name}")
+
+        val relsPath = "ppt/slides/_rels/slide$slideNumber.xml.rels"
+        val relsXml = entries[relsPath]?.toString(Charsets.UTF_8)
+            ?: """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"""
+
+        val existingIds = Regex("""Id="(rId\d+)"""").findAll(relsXml).map { it.groupValues[1] }.toSet()
+        var nextNum = existingIds.size + 10
+        while ("rId$nextNum" in existingIds) nextNum++
+        val rId = "rId$nextNum"
+
+        val mediaName = "nexo_slide${slideNumber}_${System.currentTimeMillis()}.${payload.ext}"
+        entries["ppt/media/$mediaName"] = payload.bytes
+        entries[relsPath] = relsXml.replace(
+            "</Relationships>",
+            """<Relationship Id="$rId" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/$mediaName"/></Relationships>""",
+        ).toByteArray(Charsets.UTF_8)
+
+        val ctXml = entries["[Content_Types].xml"]?.toString(Charsets.UTF_8).orEmpty()
+        if (ctXml.isNotBlank() && !ctXml.contains("""Extension="${payload.ext}"""", ignoreCase = true)) {
+            entries["[Content_Types].xml"] = ctXml.replace(
+                "</Types>",
+                """<Default Extension="${payload.ext}" ContentType="${payload.mime}"/></Types>""",
+            ).toByteArray(Charsets.UTF_8)
+        }
+
+        val xEmu = (xCm.coerceIn(0.5f, 30f) * 360_000f).toLong()
+        val yEmu = (yCm.coerceIn(0.5f, 17f) * 360_000f).toLong()
+        val targetW = (widthCm.coerceIn(2f, 30f) * 360_000f).toLong()
+        val aspect = payload.heightPx.toDouble() / payload.widthPx.coerceAtLeast(1).toDouble()
+        val targetH = (targetW * aspect).toLong().coerceIn(360_000L, 5_600_000L)
+
+        val maxExistingSpId = Regex("""<p:cNvPr\s+id="(\d+)"""").findAll(slideXml)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .maxOrNull() ?: 50
+        val picXml = pictureShape(
+            id = maxExistingSpId + 1,
+            name = imageFile.name,
+            rId = rId,
+            x = xEmu,
+            y = yEmu,
+            cx = targetW,
+            cy = targetH,
+        )
+        entries[slidePath] = slideXml.replace("</p:spTree>", "$picXml</p:spTree>").toByteArray(Charsets.UTF_8)
+        writeZip(pptxFile, entries)
     }
 
     private fun parseSlideBlock(index: Int, total: Int, raw: String, defaultFooter: String): SlideLayout {
@@ -252,6 +404,41 @@ object PptxProEngine {
             return SlideLayout.TwoCol(title, lh, lb, rh, rb)
         }
 
+        // 3a. Check Horizontal Process / Timeline Steps (::steps)
+        val stepsIdx = body.indexOfFirst { it.equals("::steps", true) }
+        if (stepsIdx >= 0) {
+            val subtitle = body.take(stepsIdx).firstOrNull()?.removePrefix("## ")?.removePrefix("> ")?.trim().orEmpty()
+            val stepItems = body.drop(stepsIdx + 1).mapNotNull { rawLine ->
+                val cleaned = cleanBullet(rawLine)
+                if (cleaned.isBlank()) return@mapNotNull null
+                val pipeParts = cleaned.split("|", limit = 2)
+                if (pipeParts.size == 2) {
+                    pipeParts[0].trim() to pipeParts[1].trim()
+                } else {
+                    val colonParts = cleaned.split(Regex("""\s*[:–—-]\s+"""), limit = 2)
+                    if (colonParts.size == 2) colonParts[0].replace("**", "").trim() to colonParts[1].trim()
+                    else cleaned.replace("**", "").trim() to ""
+                }
+            }.take(5)
+            if (stepItems.size >= 2) {
+                return SlideLayout.StepsSlide(title, subtitle, stepItems)
+            }
+        }
+
+        // 3b. Check Image slide (`![caption](file.png)`)
+        val imgRegex = Regex("""^!\[([^\]]*)\]\(([^)]+)\)$""")
+        val imgLine = body.firstOrNull { imgRegex.matches(it) }
+        if (imgLine != null) {
+            val m = imgRegex.find(imgLine)!!
+            val caption = m.groupValues[1].trim()
+            val path = m.groupValues[2].trim()
+            val remain = body.filter { it != imgLine }
+            val sub = remain.firstOrNull()?.takeIf { it.startsWith("## ") || it.startsWith("> ") }
+                ?.removePrefix("## ")?.removePrefix("> ")?.trim().orEmpty()
+            val bullets = (if (sub.isNotEmpty()) remain.drop(1) else remain).map { cleanBullet(it) }.filter { it.isNotBlank() }
+            return SlideLayout.ImageSlide(title, sub, path, caption, bullets)
+        }
+
         // 4. Cover / Closing
         val hasBullets = body.any { it.startsWith("- ") || it.startsWith("* ") || it.matches(Regex("""^\d+\.\s+.*""")) }
         if (isCoverTag || ((index == 0 || index == total - 1) && !hasBullets && body.size <= 3)) {
@@ -279,6 +466,7 @@ object PptxProEngine {
         layout: SlideLayout,
         t: PptxTheme,
         footerLabel: String,
+        slideImage: PptxImagePayload? = null,
     ): String {
         val shapes = StringBuilder()
         var shapeId = 2
@@ -422,6 +610,112 @@ object PptxProEngine {
                 )
                 shapes.append(footerShape(nextId(), footerLabel, num, total, t))
             }
+
+            is SlideLayout.ImageSlide -> {
+                shapes.append(headerBar(nextId(), nextId(), layout.title, layout.subtitle, t))
+                val bodyY = if (layout.subtitle.isNotBlank()) 1650000L else 1420000L
+                val bodyH = 6200000L - bodyY
+                if (layout.bullets.isNotEmpty()) {
+                    // Left bullet card + right image card
+                    shapes.append(rectShape(nextId(), "LeftCard", 600000, bodyY, 5350000, bodyH, t.cardFillHex, t.cardBorderHex, rounded = true))
+                    shapes.append(
+                        textShape(
+                            nextId(), "LeftBody", 820000, bodyY + 200000, 4900000, bodyH - 360000,
+                            bulletParagraphs(layout.bullets, 1600, t.bodyHex),
+                        ),
+                    )
+                    shapes.append(rectShape(nextId(), "RightImgCard", 6242000, bodyY, 5350000, bodyH, t.cardFillHex, t.cardBorderHex, rounded = true))
+                    if (slideImage != null) {
+                        val capH = if (layout.caption.isNotBlank()) 420000L else 0L
+                        val maxW = 4950000L
+                        val maxH = (bodyH - 360000L - capH).coerceAtLeast(1_000_000L)
+                        val (cx, cy) = fitBoxEmu(slideImage.widthPx, slideImage.heightPx, maxW, maxH)
+                        val imgX = 6242000L + (5350000L - cx) / 2L
+                        val imgY = bodyY + 180000L + (maxH - cy) / 2L
+                        shapes.append(pictureShape(nextId(), layout.imagePath, "rIdImg1", imgX, imgY, cx, cy))
+                    } else {
+                        shapes.append(
+                            textShape(
+                                nextId(), "ImgFallback", 6462000, bodyY + 1400000, 4900000, 1200000,
+                                richParagraphs(listOf("[Hình ảnh: ${layout.imagePath}]"), 1500, t.mutedHex, boldDefault = false, align = "ctr"),
+                            ),
+                        )
+                    }
+                    if (layout.caption.isNotBlank()) {
+                        shapes.append(
+                            textShape(
+                                nextId(), "ImgCaption", 6362000, bodyY + bodyH - 420000L, 5110000, 360000,
+                                richParagraphs(listOf(layout.caption), 1200, t.mutedHex, boldDefault = false, align = "ctr"),
+                            ),
+                        )
+                    }
+                } else {
+                    shapes.append(rectShape(nextId(), "ImageCard", 600000, bodyY, 10992000, bodyH, t.cardFillHex, t.cardBorderHex, rounded = true))
+                    if (slideImage != null) {
+                        val capH = if (layout.caption.isNotBlank()) 440000L else 0L
+                        val maxW = 10400000L
+                        val maxH = (bodyH - 340000L - capH).coerceAtLeast(1_200_000L)
+                        val (cx, cy) = fitBoxEmu(slideImage.widthPx, slideImage.heightPx, maxW, maxH)
+                        val imgX = 600000L + (10992000L - cx) / 2L
+                        val imgY = bodyY + 160000L + (maxH - cy) / 2L
+                        shapes.append(pictureShape(nextId(), layout.imagePath, "rIdImg1", imgX, imgY, cx, cy))
+                    } else {
+                        shapes.append(
+                            textShape(
+                                nextId(), "ImgFallback", 900000, bodyY + 1400000, 10392000, 1200000,
+                                richParagraphs(listOf("[Hình ảnh: ${layout.imagePath}]"), 1800, t.mutedHex, boldDefault = false, align = "ctr"),
+                            ),
+                        )
+                    }
+                    if (layout.caption.isNotBlank()) {
+                        shapes.append(
+                            textShape(
+                                nextId(), "ImgCaption", 900000, bodyY + bodyH - 440000L, 10392000, 360000,
+                                richParagraphs(listOf(layout.caption), 1300, t.mutedHex, boldDefault = false, align = "ctr"),
+                            ),
+                        )
+                    }
+                }
+                shapes.append(footerShape(nextId(), footerLabel, num, total, t))
+            }
+
+            is SlideLayout.StepsSlide -> {
+                shapes.append(headerBar(nextId(), nextId(), layout.title, layout.subtitle, t))
+                val count = layout.steps.size.coerceIn(2, 5)
+                val gap = 200000L
+                val totalW = 10992000L
+                val cardW = (totalW - gap * (count - 1)) / count
+                val startY = if (layout.subtitle.isNotBlank()) 1820000L else 1580000L
+                val cardH = 6100000L - startY
+                // Connecting track line behind badges
+                shapes.append(rectShape(nextId(), "StepTrack", 600000L + cardW / 2, startY + 340000L, totalW - cardW, 50000L, t.accentSoftHex, null))
+                layout.steps.take(count).forEachIndexed { idx, (stepTitle, stepDesc) ->
+                    val x = 600000L + idx * (cardW + gap)
+                    shapes.append(rectShape(nextId(), "StepCard$idx", x, startY + 620000L, cardW, cardH - 620000L, t.cardFillHex, t.cardBorderHex, rounded = true))
+                    shapes.append(rectShape(nextId(), "StepBadge$idx", x + (cardW - 680000L) / 2, startY, 680000L, 680000L, t.accentHex, null, rounded = true))
+                    shapes.append(
+                        textShape(
+                            nextId(), "StepNum$idx", x + (cardW - 680000L) / 2, startY + 120000L, 680000L, 450000L,
+                            richParagraphs(listOf(String.format("%02d", idx + 1)), 2200, "FFFFFF", boldDefault = true, align = "ctr"),
+                        ),
+                    )
+                    shapes.append(
+                        textShape(
+                            nextId(), "StepTitle$idx", x + 120000L, startY + 840000L, cardW - 240000L, 760000L,
+                            richParagraphs(listOf(stepTitle), 1700, t.titleHex, boldDefault = true, align = "ctr"),
+                        ),
+                    )
+                    if (stepDesc.isNotBlank()) {
+                        shapes.append(
+                            textShape(
+                                nextId(), "StepDesc$idx", x + 120000L, startY + 1650000L, cardW - 240000L, cardH - 1800000L,
+                                richParagraphs(listOf(stepDesc), 1350, t.bodyHex, boldDefault = false, align = "ctr"),
+                            ),
+                        )
+                    }
+                }
+                shapes.append(footerShape(nextId(), footerLabel, num, total, t))
+            }
         }
 
         val slideBg = if (layout is SlideLayout.Cover) t.coverBgHex else t.bgHex
@@ -507,6 +801,31 @@ object PptxProEngine {
   </p:spPr>
   <p:txBody><a:bodyPr wrap="square" lIns="60000" tIns="40000" rIns="60000" bIns="40000"/><a:lstStyle/>$paragraphsXml</p:txBody>
 </p:sp>"""
+
+    private fun fitBoxEmu(widthPx: Int, heightPx: Int, maxW: Long, maxH: Long): Pair<Long, Long> {
+        val aspect = widthPx.coerceAtLeast(1).toDouble() / heightPx.coerceAtLeast(1).toDouble()
+        var w = maxW
+        var h = (w / aspect).toLong()
+        if (h > maxH) {
+            h = maxH
+            w = (h * aspect).toLong()
+        }
+        return w.coerceAtLeast(360_000L) to h.coerceAtLeast(360_000L)
+    }
+
+    private fun pictureShape(
+        id: Int,
+        name: String,
+        rId: String,
+        x: Long,
+        y: Long,
+        cx: Long,
+        cy: Long,
+    ): String = """<p:pic>
+  <p:nvPicPr><p:cNvPr id="$id" name="${xmlEscape(name)}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>
+  <p:blipFill><a:blip r:embed="$rId"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+  <p:spPr><a:xfrm><a:off x="$x" y="$y"/><a:ext cx="$cx" cy="$cy"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+</p:pic>"""
 
     private fun nativeTableShape(
         id: Int,
@@ -677,6 +996,17 @@ object PptxProEngine {
                         val last = kpis.removeAt(kpis.lastIndex)
                         kpis.add(last.first to lines.first())
                     }
+                    name.startsWith("StepNum", true) -> {
+                        layoutHint = "kpi"
+                    }
+                    name.startsWith("StepTitle", true) -> {
+                        layoutHint = "kpi"
+                        kpis.add(lines.first() to "")
+                    }
+                    name.startsWith("StepDesc", true) && kpis.isNotEmpty() -> {
+                        val last = kpis.removeAt(kpis.lastIndex)
+                        kpis.add(last.first to lines.first())
+                    }
                     else -> bullets.addAll(lines)
                 }
             }
@@ -698,6 +1028,11 @@ object PptxProEngine {
                         if (rowVals.isNotEmpty()) tableRows.add(rowVals)
                     }
                 }
+            }
+
+            val pics = doc.getElementsByTagNameNS("*", "pic")
+            if (pics.length > 0 && layoutHint == "content") {
+                bullets.add("[Slide chứa ${pics.length} hình ảnh đính kèm]")
             }
 
             if (layoutHint == "content" && idx == 0 && bullets.isEmpty() && subtitle.isNotBlank()) {

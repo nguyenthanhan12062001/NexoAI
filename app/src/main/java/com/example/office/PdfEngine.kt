@@ -20,6 +20,8 @@ import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.pdmodel.common.PDRectangle
 import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
 import com.tom_roush.pdfbox.pdmodel.graphics.image.JPEGFactory
+import com.tom_roush.pdfbox.pdmodel.graphics.image.LosslessFactory
+import com.tom_roush.pdfbox.pdmodel.graphics.state.PDExtendedGraphicsState
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
 import com.tom_roush.pdfbox.util.Matrix
@@ -215,49 +217,117 @@ object PdfEngine {
         file: File,
         startPage: Int = 1,
         endPage: Int? = null,
+        enableOcrFallback: Boolean = true,
     ): String {
         if (context != null) ensureInitialized(context)
+        val rawByPage = LinkedHashMap<Int, String>()
+        var total = 0
         PDDocument.load(file).use { doc ->
-            val total = doc.numberOfPages
+            total = doc.numberOfPages
             if (total == 0) return "(PDF has 0 pages)"
             val from = startPage.coerceIn(1, total)
             val to = (endPage ?: total).coerceIn(from, total)
-            val sb = StringBuilder()
             val stripper = PDFTextStripper()
             for (page in from..to) {
                 stripper.startPage = page
                 stripper.endPage = page
-                val pageText = stripper.getText(doc).trim()
-                sb.appendLine("=== Page $page / $total ===")
-                sb.appendLine(if (pageText.isBlank()) "(Trang trống hoặc dạng ảnh scan)" else pageText)
-                sb.appendLine()
+                rawByPage[page] = stripper.getText(doc).trim()
             }
-            return sb.toString().trim()
         }
+
+        val blankPages = rawByPage.filterValues { it.isBlank() }.keys.sorted()
+        val ocrResults = if (enableOcrFallback && blankPages.isNotEmpty()) {
+            // Cap automatic OCR fallback to 12 blank pages per read call for fast responsiveness
+            val targetPages = blankPages.take(12)
+            val collected = LinkedHashMap<Int, String>()
+            val chunkFirst = targetPages.first()
+            val chunkLast = targetPages.last()
+            val rawOcr = MlKitOcrEngine.ocrPdfPages(file, chunkFirst, chunkLast)
+            for (p in targetPages) {
+                rawOcr[p]?.takeIf { it.isNotBlank() }?.let { collected[p] = it }
+            }
+            collected
+        } else {
+            emptyMap()
+        }
+
+        val sb = StringBuilder()
+        for ((page, pageText) in rawByPage) {
+            sb.appendLine("=== Page $page / $total ===")
+            when {
+                pageText.isNotBlank() -> sb.appendLine(pageText)
+                !ocrResults[page].isNullOrBlank() -> {
+                    sb.appendLine("[OCR trên thiết bị]")
+                    sb.appendLine(ocrResults.getValue(page))
+                }
+                else -> sb.appendLine("(Trang trống hoặc dạng ảnh scan)")
+            }
+            sb.appendLine()
+        }
+        return sb.toString().trim()
+    }
+
+    fun ocrPages(
+        file: File,
+        startPage: Int = 1,
+        endPage: Int? = null,
+    ): String {
+        val total = getPageCount(file)
+        if (total == 0) return "(PDF has 0 pages or cannot render pages)"
+        val from = startPage.coerceIn(1, total)
+        val to = (endPage ?: minOf(from + 11, total)).coerceIn(from, total)
+        val ocrMap = MlKitOcrEngine.ocrPdfPages(file, from, to)
+        val sb = StringBuilder()
+        for (page in from..to) {
+            val txt = ocrMap[page].orEmpty().trim()
+            sb.appendLine("=== Page $page / $total (OCR) ===")
+            sb.appendLine(if (txt.isBlank()) "(Không nhận diện được chữ trên trang này)" else txt)
+            sb.appendLine()
+        }
+        return sb.toString().trim()
     }
 
     fun search(context: Context, file: File, query: String): String {
         ensureInitialized(context)
         if (query.isBlank()) return "Query cannot be empty."
+        val matches = mutableListOf<String>()
+        val blankPages = mutableListOf<Int>()
         PDDocument.load(file).use { doc ->
             val total = doc.numberOfPages
             val stripper = PDFTextStripper()
-            val matches = mutableListOf<String>()
             for (page in 1..total) {
                 stripper.startPage = page
                 stripper.endPage = page
-                val lines = stripper.getText(doc).lines()
-                lines.forEachIndexed { idx, line ->
-                    if (line.contains(query, ignoreCase = true)) {
-                        matches.add("Page $page (line ${idx + 1}): ${line.trim()}")
+                val raw = stripper.getText(doc)
+                if (raw.isBlank()) {
+                    blankPages.add(page)
+                } else {
+                    raw.lines().forEachIndexed { idx, line ->
+                        if (line.contains(query, ignoreCase = true)) {
+                            matches.add("Page $page (line ${idx + 1}): ${line.trim()}")
+                        }
                     }
                 }
             }
-            return if (matches.isEmpty()) {
-                "No matches for '$query' in ${file.name}."
-            } else {
-                "Found ${matches.size} match(es) in ${file.name}:\n" + matches.take(80).joinToString("\n")
+        }
+        if (blankPages.isNotEmpty()) {
+            val ocrTargets = blankPages.take(12)
+            val ocrMap = MlKitOcrEngine.ocrPdfPages(file, ocrTargets.first(), ocrTargets.last())
+            for (p in ocrTargets) {
+                val ocrText = ocrMap[p].orEmpty()
+                if (ocrText.isNotBlank()) {
+                    ocrText.lines().forEachIndexed { idx, line ->
+                        if (line.contains(query, ignoreCase = true)) {
+                            matches.add("Page $p [OCR] (line ${idx + 1}): ${line.trim()}")
+                        }
+                    }
+                }
             }
+        }
+        return if (matches.isEmpty()) {
+            "No matches for '$query' in ${file.name}."
+        } else {
+            "Found ${matches.size} match(es) in ${file.name}:\n" + matches.take(80).joinToString("\n")
         }
     }
 
@@ -926,6 +996,190 @@ object PdfEngine {
             temp.delete()
         }
         return count
+    }
+
+    fun addWatermark(
+        context: Context,
+        sourceFile: File,
+        outFile: File,
+        text: String,
+        opacity: Float = 0.22f,
+        angleDeg: Float = 45f,
+        hexColor: String = "#DC2626",
+        fontSize: Float = 52f,
+    ): Int {
+        ensureInitialized(context)
+        if (text.isBlank()) throw IllegalArgumentException("Watermark text cannot be empty")
+        outFile.parentFile?.mkdirs()
+        val temp = File(outFile.parentFile, ".tmp_wm_${System.currentTimeMillis()}_${outFile.name}")
+        val (r, g, b) = parseHexColorRgb(hexColor)
+        val cleanAlpha = opacity.coerceIn(0.05f, 0.90f)
+        val cleanSize = fontSize.coerceIn(14f, 120f)
+        val radians = Math.toRadians(angleDeg.toDouble())
+
+        var pageCount = 0
+        PDDocument.load(sourceFile).use { doc ->
+            val (_, boldFont) = loadUnicodeFonts(context, doc)
+            val sanitize = buildEncodableSanitizer(boldFont)
+            val cleanText = sanitize(text.trim())
+            val textW = measureTextWidth(boldFont, sanitize, cleanText, cleanSize)
+            val extState = PDExtendedGraphicsState().apply {
+                nonStrokingAlphaConstant = cleanAlpha
+            }
+            pageCount = doc.numberOfPages
+            for (i in 0 until pageCount) {
+                val page = doc.getPage(i)
+                val box = page.cropBox ?: page.mediaBox ?: PDRectangle.A4
+                val cx = box.lowerLeftX + box.width / 2f
+                val cy = box.lowerLeftY + box.height / 2f
+                PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true).use { cs ->
+                    cs.saveGraphicsState()
+                    cs.setGraphicsStateParameters(extState)
+                    cs.setNonStrokingColor(r, g, b)
+                    cs.beginText()
+                    cs.setFont(boldFont, cleanSize)
+                    val m = Matrix.getTranslateInstance(cx, cy)
+                    m.concatenate(Matrix.getRotateInstance(radians, 0f, 0f))
+                    m.concatenate(Matrix.getTranslateInstance(-textW / 2f, -cleanSize * 0.35f))
+                    cs.setTextMatrix(m)
+                    runCatching { cs.showText(cleanText) }
+                    cs.endText()
+                    cs.restoreGraphicsState()
+                }
+            }
+            doc.save(temp)
+        }
+        if (outFile.exists()) outFile.delete()
+        if (!temp.renameTo(outFile)) {
+            temp.copyTo(outFile, overwrite = true)
+            temp.delete()
+        }
+        return pageCount
+    }
+
+    fun stampImage(
+        context: Context,
+        sourceFile: File,
+        outFile: File,
+        imageFile: File,
+        pageSpec: String = "last",
+        xPt: Float? = null,
+        yPt: Float? = null,
+        widthPt: Float = 110f,
+    ): Int {
+        ensureInitialized(context)
+        if (!imageFile.exists()) throw IllegalArgumentException("Không tìm thấy tệp ảnh: ${imageFile.name}")
+        val bmp = BitmapFactory.decodeFile(imageFile.absolutePath)
+            ?: throw IllegalArgumentException("Không thể đọc ảnh: ${imageFile.name}")
+        outFile.parentFile?.mkdirs()
+        val temp = File(outFile.parentFile, ".tmp_stamp_${System.currentTimeMillis()}_${outFile.name}")
+
+        var stampedPages = 0
+        try {
+            PDDocument.load(sourceFile).use { doc ->
+                val total = doc.numberOfPages
+                if (total == 0) throw IllegalStateException("PDF có 0 trang")
+                val targetPages = resolvePageIndices(pageSpec, total)
+                val pdImg = runCatching { LosslessFactory.createFromImage(doc, bmp) }
+                    .getOrElse { JPEGFactory.createFromImage(doc, bmp, 0.92f) }
+                val drawW = widthPt.coerceIn(24f, 500f)
+                val drawH = (drawW * bmp.height.coerceAtLeast(1) / bmp.width.coerceAtLeast(1).toFloat())
+
+                for (pageIdx in targetPages) {
+                    val page = doc.getPage(pageIdx)
+                    val box = page.cropBox ?: page.mediaBox ?: PDRectangle.A4
+                    val drawX = box.lowerLeftX + (xPt ?: (box.width - drawW - 56f).coerceAtLeast(16f))
+                    val drawY = box.lowerLeftY + (yPt ?: 52f)
+                    PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true).use { cs ->
+                        cs.drawImage(pdImg, drawX, drawY, drawW, drawH)
+                    }
+                    stampedPages++
+                }
+                doc.save(temp)
+            }
+        } finally {
+            bmp.recycle()
+        }
+        if (outFile.exists()) outFile.delete()
+        if (!temp.renameTo(outFile)) {
+            temp.copyTo(outFile, overwrite = true)
+            temp.delete()
+        }
+        return stampedPages
+    }
+
+    fun renderPagesToFiles(
+        file: File,
+        outDir: File,
+        fromPage: Int = 1,
+        toPage: Int? = null,
+        prefix: String = file.nameWithoutExtension,
+        targetWidthPx: Int = 1440,
+    ): List<File> {
+        outDir.mkdirs()
+        val outFiles = mutableListOf<File>()
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            PdfRenderer(pfd).use { renderer ->
+                val total = renderer.pageCount
+                if (total == 0) return emptyList()
+                val start = fromPage.coerceIn(1, total)
+                val end = (toPage ?: minOf(start + 9, total)).coerceIn(start, minOf(start + 14, total))
+                val safePrefix = prefix.replace(Regex("""[^\p{L}\p{N}_-]+"""), "_").trim('_').ifBlank { "page" }
+                for (p in start..end) {
+                    renderer.openPage(p - 1).use { page ->
+                        val scale = targetWidthPx.toFloat() / page.width.coerceAtLeast(1)
+                        val h = (page.height * scale).toInt().coerceAtLeast(1)
+                        val bmp = Bitmap.createBitmap(targetWidthPx, h, Bitmap.Config.ARGB_8888)
+                        bmp.eraseColor(android.graphics.Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        val outFile = File(outDir, "${safePrefix}_p${p}.png")
+                        outFile.outputStream().buffered().use { os ->
+                            bmp.compress(Bitmap.CompressFormat.PNG, 92, os)
+                        }
+                        bmp.recycle()
+                        outFiles.add(outFile)
+                    }
+                }
+            }
+        }
+        return outFiles
+    }
+
+    private fun resolvePageIndices(spec: String, total: Int): List<Int> {
+        val clean = spec.trim().lowercase()
+        return when {
+            clean == "all" || clean == "*" -> (0 until total).toList()
+            clean == "first" -> listOf(0)
+            clean == "last" || clean.isBlank() -> listOf(total - 1)
+            else -> {
+                val out = LinkedHashSet<Int>()
+                for (part in clean.split(',')) {
+                    val p = part.trim()
+                    if (p.contains('-')) {
+                        val bounds = p.split('-', limit = 2)
+                        val a = bounds.getOrNull(0)?.toIntOrNull()?.coerceIn(1, total) ?: continue
+                        val b = bounds.getOrNull(1)?.toIntOrNull()?.coerceIn(a, total) ?: a
+                        for (num in a..b) out.add(num - 1)
+                    } else {
+                        p.toIntOrNull()?.coerceIn(1, total)?.let { out.add(it - 1) }
+                    }
+                }
+                if (out.isEmpty()) listOf(total - 1) else out.toList()
+            }
+        }
+    }
+
+    private fun parseHexColorRgb(rawHex: String): Triple<Float, Float, Float> {
+        val hex = rawHex.trim().removePrefix("#")
+        if (hex.length == 6) {
+            val r = hex.substring(0, 2).toIntOrNull(16)
+            val g = hex.substring(2, 4).toIntOrNull(16)
+            val b = hex.substring(4, 6).toIntOrNull(16)
+            if (r != null && g != null && b != null) {
+                return Triple(r / 255f, g / 255f, b / 255f)
+            }
+        }
+        return Triple(220f / 255f, 38f / 255f, 38f / 255f)
     }
 
     fun renderPreviewPages(file: File, maxPages: Int = 20, targetWidthPx: Int = 1080): List<Bitmap> {

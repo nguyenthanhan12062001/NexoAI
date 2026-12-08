@@ -1,8 +1,28 @@
 package com.example.llm
 
+data class CompactionOutcome(
+    val messages: List<LlmMessage>,
+    val summary: String?,
+    val didCompact: Boolean,
+    val estimatedTokens: Int,
+)
+
 object ContextManager {
     private const val KEEP_RECENT_TOOL_OUTPUTS = 6
     private const val OLD_TOOL_MAX_CHARS = 800
+    private val FILE_MENTION_REGEX = Regex("""[A-Za-z0-9_\-\.]+\.(?:pdf|docx|xlsx|xlsm|pptx|csv|txt|md|png|jpg|jpeg|webp|bas)""", RegexOption.IGNORE_CASE)
+
+    fun recommendedWindowTokens(modelId: String): Int {
+        val lower = modelId.lowercase()
+        return when {
+            lower.contains("gemini") -> 128_000
+            lower.contains("claude") -> 128_000
+            lower.contains("gpt-4o") || lower.contains("gpt-5") || lower.contains("o3") || lower.contains("o4") -> 128_000
+            lower.contains("deepseek") || lower.contains("qwen") -> 64_000
+            lower.contains("llama") || lower.contains("mistral") || lower.contains("gemma") -> 48_000
+            else -> 64_000
+        }
+    }
 
     /**
      * ContextHygiene: keep the most recent tool outputs verbatim for accurate multi-step
@@ -35,8 +55,7 @@ object ContextManager {
     }
 
     /**
-     * When history exceeds ~80% of target context window, fold older turns into a
-     * structured summary block while preserving the last 8 conversational messages.
+     * Backward-compatible wrapper returning (preparedMessages, updatedSummary).
      */
     fun trimOrSummarizeForBudget(
         messages: List<LlmMessage>,
@@ -44,51 +63,115 @@ object ContextManager {
         contextWindowTokens: Int,
         thresholdRatio: Float = 0.80f,
     ): Pair<List<LlmMessage>, String?> {
+        val outcome = compactForBudget(messages, compactedSummary, contextWindowTokens, thresholdRatio)
+        return outcome.messages to outcome.summary
+    }
+
+    /**
+     * Compacts older turns when history exceeds budget OR turns grow long, WITHOUT mutating
+     * `messages[0]` (STATIC_SYSTEM_PROMPT) so LLM Prompt Prefix Caching achieves maximum cache hits.
+     */
+    fun compactForBudget(
+        messages: List<LlmMessage>,
+        compactedSummary: String?,
+        contextWindowTokens: Int,
+        thresholdRatio: Float = 0.78f,
+    ): CompactionOutcome {
         val hygiene = applyHygiene(messages)
         val limit = (contextWindowTokens * thresholdRatio).toInt().coerceAtLeast(8_000)
         val system = hygiene.filter { it.role == "system" }
         val conv = hygiene.filter { it.role != "system" }
 
-        val prefixSummary = if (!compactedSummary.isNullOrBlank()) {
-            listOf(
+        fun buildSummaryTurns(summaryText: String?): List<LlmMessage> {
+            if (summaryText.isNullOrBlank()) return emptyList()
+            return listOf(
                 LlmMessage(
-                    role = "system",
-                    content = "Tóm tắt ngữ cảnh các lượt hội thoại trước:\n$compactedSummary",
+                    role = "user",
+                    content = "[TÓM TẮT NGỮ CẢNH CÁC LƯỢT TRƯỚC]\n$summaryText",
+                ),
+                LlmMessage(
+                    role = "assistant",
+                    content = "Đã ghi nhận ngữ cảnh các lượt trước và tiếp tục xử lý chính xác.",
                 ),
             )
-        } else {
-            emptyList()
         }
 
-        val combined = system + prefixSummary + conv
-        if (estimateTokens(combined) <= limit || conv.size <= 8) {
-            return combined to compactedSummary
+        val combined = system + buildSummaryTurns(compactedSummary) + conv
+        val currentEst = estimateTokens(combined)
+        val needsTurnCompact = conv.size > 20 && currentEst > 18_000
+        if ((currentEst <= limit && !needsTurnCompact) || conv.size <= 8) {
+            return CompactionOutcome(
+                messages = combined,
+                summary = compactedSummary,
+                didCompact = false,
+                estimatedTokens = currentEst,
+            )
         }
 
-        val older = conv.dropLast(8)
-        val recent = conv.takeLast(8)
+        // Keep at least last 8 messages and ensure we don't split an assistant(toolCalls)->tool pair
+        var splitAt = (conv.size - 8).coerceAtLeast(1)
+        while (splitAt > 0 && conv[splitAt].role == "tool") {
+            splitAt--
+        }
+        val older = conv.take(splitAt)
+        val recent = conv.drop(splitAt)
+        if (older.isEmpty()) {
+            return CompactionOutcome(
+                messages = combined,
+                summary = compactedSummary,
+                didCompact = false,
+                estimatedTokens = currentEst,
+            )
+        }
+
+        val touchedFiles = LinkedHashSet<String>()
+        val goalNotes = mutableListOf<String>()
+        val decisionNotes = mutableListOf<String>()
+        val toolNotes = mutableListOf<String>()
+
+        older.forEach { m ->
+            FILE_MENTION_REGEX.findAll(m.content).forEach { match ->
+                if (touchedFiles.size < 16) touchedFiles.add(match.value)
+            }
+            val compactLine = m.content.replace(Regex("""\s+"""), " ").trim()
+            when (m.role) {
+                "user" -> if (compactLine.isNotBlank()) goalNotes.add(compactLine.take(180))
+                "assistant" -> if (compactLine.isNotBlank()) decisionNotes.add(compactLine.take(180))
+                "tool" -> {
+                    val head = compactLine.take(140)
+                    if (head.isNotBlank()) toolNotes.add("${m.toolName ?: "tool"}: $head")
+                }
+            }
+        }
+
         val condensed = buildString {
             if (!compactedSummary.isNullOrBlank()) {
-                appendLine(compactedSummary)
+                appendLine(compactedSummary.take(1_600))
                 appendLine("---")
             }
-            for (m in older) {
-                val roleLabel = when (m.role) {
-                    "user" -> "Người dùng"
-                    "assistant" -> "AI"
-                    "tool" -> "Tool(${m.toolName ?: "office_cli"})"
-                    else -> m.role
-                }
-                appendLine("- $roleLabel: ${m.content.replace("\n", " ").take(240)}")
+            if (touchedFiles.isNotEmpty()) {
+                appendLine("Tệp liên quan: ${touchedFiles.joinToString(", ")}")
             }
-        }.trim().take(4_000)
+            if (goalNotes.isNotEmpty()) {
+                appendLine("Yêu cầu người dùng:")
+                goalNotes.takeLast(5).forEach { appendLine("- $it") }
+            }
+            if (decisionNotes.isNotEmpty()) {
+                appendLine("Kết quả/quyết định AI:")
+                decisionNotes.takeLast(5).forEach { appendLine("- $it") }
+            }
+            if (toolNotes.isNotEmpty()) {
+                appendLine("Công cụ đã chạy:")
+                toolNotes.takeLast(6).forEach { appendLine("- $it") }
+            }
+        }.trim().take(3_600)
 
-        val compactedList = system + listOf(
-            LlmMessage(
-                role = "system",
-                content = "Tóm tắt ngữ cảnh các lượt hội thoại trước:\n$condensed",
-            ),
-        ) + recent
-        return compactedList to condensed
+        val compactedList = system + buildSummaryTurns(condensed) + recent
+        return CompactionOutcome(
+            messages = compactedList,
+            summary = condensed,
+            didCompact = true,
+            estimatedTokens = estimateTokens(compactedList),
+        )
     }
 }

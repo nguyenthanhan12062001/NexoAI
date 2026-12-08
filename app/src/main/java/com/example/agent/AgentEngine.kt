@@ -43,11 +43,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.coroutineContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -64,6 +66,19 @@ enum class ToolStepStatus {
     DONE,
     ERROR,
 }
+
+@Serializable
+data class TaskPlanItem(
+    val id: String = "",
+    val title: String = "",
+    val status: String = "pending", // pending | in_progress | done
+)
+
+@Serializable
+data class TaskPlanPayload(
+    val goal: String = "",
+    val tasks: List<TaskPlanItem> = emptyList(),
+)
 
 data class ToolStepProgress(
     val id: String,
@@ -87,7 +102,11 @@ data class StreamingTurnState(
     val activeToolCommand: String? = null,
     val activeToolDescription: String? = null,
     val toolSteps: List<ToolStepProgress> = emptyList(),
+    val taskPlanGoal: String = "",
+    val taskPlan: List<TaskPlanItem> = emptyList(),
     val lastCachedTokens: Int = 0,
+    val didCompactContext: Boolean = false,
+    val estimatedPromptTokens: Int = 0,
 )
 
 class AgentEngine(
@@ -156,6 +175,7 @@ class AgentEngine(
 
         var currentRouteProvider = activeProvider
         var currentRouteModel = activeModel
+        var activeCompactedSummary = session.compactedSummary
         var highestCachedTokens = 0
         var activeContentAcc = StringBuilder()
         var activeThinkingAcc = StringBuilder()
@@ -219,15 +239,21 @@ class AgentEngine(
                     }
                 }
 
-                val (preparedMsgs, newSummary) = ContextManager.trimOrSummarizeForBudget(
+                val compactOutcome = ContextManager.compactForBudget(
                     messages = rawLlmMsgs,
-                    compactedSummary = session.compactedSummary,
-                    contextWindowTokens = 128_000,
+                    compactedSummary = activeCompactedSummary,
+                    contextWindowTokens = ContextManager.recommendedWindowTokens(currentRouteModel),
                     thresholdRatio = settings.autoCompactThreshold,
                 )
-                if (newSummary != null && newSummary != session.compactedSummary) {
-                    chatRepository.updateCompactedSummary(sessionId, newSummary)
+                val preparedMsgs = compactOutcome.messages
+                if (compactOutcome.summary != null && compactOutcome.summary != activeCompactedSummary) {
+                    activeCompactedSummary = compactOutcome.summary
+                    chatRepository.updateCompactedSummary(sessionId, compactOutcome.summary)
                 }
+                _streamState.value = _streamState.value.copy(
+                    didCompactContext = _streamState.value.didCompactContext || compactOutcome.didCompact,
+                    estimatedPromptTokens = compactOutcome.estimatedTokens,
+                )
 
                 var completed: StreamEvent.Completed? = null
                 val contentAcc = StringBuilder().also { activeContentAcc = it }
@@ -510,8 +536,9 @@ class AgentEngine(
         workspaceDir: File,
     ): Triple<String, Boolean, List<String>> {
         return when (tc.name) {
+            "task_plan" -> executeTaskPlanTool(tc)
             "memory_tool" -> executeMemoryTool(tc, workspaceId)
-            "web_fetch" -> executeWebFetchTool(tc)
+            "web_fetch" -> executeWebFetchTool(tc, workspaceDir)
             "plugin_call" -> executePluginTool(tc)
             "office_cli" -> {
                 val cliRes = if (rawArgSummary.isNotBlank()) {
@@ -532,27 +559,81 @@ class AgentEngine(
         }
     }
 
-    private suspend fun executeWebFetchTool(tc: ToolCallData): Triple<String, Boolean, List<String>> {
+    private fun executeTaskPlanTool(tc: ToolCallData): Triple<String, Boolean, List<String>> {
+        val payload = runCatching { json.decodeFromString<TaskPlanPayload>(tc.argumentsJson) }.getOrNull()
+            ?: runCatching {
+                val obj = json.parseToJsonElement(tc.argumentsJson).jsonObject
+                val goal = obj["goal"]?.jsonPrimitive?.content.orEmpty()
+                val arr = obj["tasks"]?.jsonArray.orEmpty().mapIndexed { i, el ->
+                    val o = el.jsonObject
+                    TaskPlanItem(
+                        id = o["id"]?.jsonPrimitive?.content ?: "step_${i + 1}",
+                        title = o["title"]?.jsonPrimitive?.content ?: "Step ${i + 1}",
+                        status = o["status"]?.jsonPrimitive?.content ?: "pending",
+                    )
+                }
+                TaskPlanPayload(goal = goal, tasks = arr)
+            }.getOrNull()
+        if (payload == null || payload.tasks.isEmpty()) {
+            return Triple("Invalid task_plan arguments: provide 'goal' and non-empty 'tasks' array.", false, emptyList())
+        }
+        _streamState.value = _streamState.value.copy(
+            taskPlanGoal = payload.goal,
+            taskPlan = payload.tasks,
+        )
+        val doneCount = payload.tasks.count { it.status.equals("done", true) }
+        val formatted = buildString {
+            appendLine("Task plan updated ($doneCount/${payload.tasks.size} done): ${payload.goal}")
+            payload.tasks.forEach { t ->
+                val mark = when (t.status.lowercase()) {
+                    "done" -> "[x]"
+                    "in_progress" -> "[~]"
+                    else -> "[ ]"
+                }
+                appendLine("$mark ${t.id}: ${t.title}")
+            }
+        }.trim()
+        return Triple(formatted, true, emptyList())
+    }
+
+    private suspend fun executeWebFetchTool(
+        tc: ToolCallData,
+        workspaceDir: File,
+    ): Triple<String, Boolean, List<String>> {
         val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
         val url = obj?.get("url")?.jsonPrimitive?.content?.trim()
             ?: extractCommandArg(tc)
         val maxChars = obj?.get("max_chars")?.jsonPrimitive?.intOrNull ?: 18_000
+        val saveAs = obj?.get("save_as")?.jsonPrimitive?.content?.trim()?.takeIf { it.isNotEmpty() }
         if (url.isBlank()) {
             return Triple("Missing required 'url' argument for web_fetch.", false, emptyList())
         }
-        val res = webFetcher.fetchUrl(url, maxChars = maxChars)
+        val res = webFetcher.fetchUrl(
+            rawUrl = url,
+            maxChars = maxChars,
+            workspaceDir = workspaceDir,
+            saveAs = saveAs,
+        )
         return res.fold(
             onSuccess = { fetched ->
+                val touched = listOfNotNull(fetched.savedFileName)
                 val out = buildString {
                     appendLine("URL: ${fetched.finalUrl}")
                     appendLine("Title: ${fetched.title}")
+                    if (!fetched.savedFileName.isNullOrBlank()) {
+                        appendLine("Saved to workspace: ${fetched.savedFileName} (${OfficeCliExecutor.formatBytes(fetched.savedBytes)}, ${fetched.mimeType})")
+                    }
                     if (!fetched.warning.isNullOrBlank()) {
                         appendLine("Warning: ${fetched.warning}")
                     }
                     appendLine()
                     appendLine(fetched.content)
+                    if (touched.isNotEmpty()) {
+                        appendLine()
+                        appendLine("[files_touched] ${touched.joinToString()}")
+                    }
                 }.trim()
-                Triple(out, true, emptyList())
+                Triple(out, true, touched)
             },
             onFailure = { err ->
                 Triple("web_fetch error: ${err.message ?: err::class.simpleName}", false, emptyList())
@@ -650,7 +731,12 @@ class AgentEngine(
     }
 
     private fun isReadOnlyToolCall(tc: ToolCallData): Boolean = when (tc.name) {
-        "web_fetch" -> true
+        "web_fetch" -> {
+            val saveAs = runCatching {
+                json.parseToJsonElement(tc.argumentsJson).jsonObject["save_as"]?.jsonPrimitive?.content
+            }.getOrNull()
+            saveAs.isNullOrBlank()
+        }
         "memory_tool" -> {
             val action = runCatching {
                 json.parseToJsonElement(tc.argumentsJson).jsonObject["action"]?.jsonPrimitive?.content?.lowercase()
@@ -667,6 +753,7 @@ class AgentEngine(
                 "xlsx" -> sub2 == "sheets" || sub2 == "read"
                 "pptx" -> sub2 == "slides" || sub2 == "read"
                 "pdf" -> sub2 == "info" || sub2 == "read" || sub2 == "search" || sub2 == "extract-blocks"
+                "batch" -> sub2 == "info"
                 else -> false
             }
         }
@@ -674,6 +761,12 @@ class AgentEngine(
     }
 
     private fun summarizeToolCallArg(tc: ToolCallData): String = when (tc.name) {
+        "task_plan" -> {
+            val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
+            val goal = obj?.get("goal")?.jsonPrimitive?.content.orEmpty()
+            val count = obj?.get("tasks")?.jsonArray?.size ?: 0
+            "plan ($count steps): ${goal.take(60)}".trim()
+        }
         "memory_tool" -> extractMemorySummary(tc)
         "web_fetch" -> {
             val url = runCatching {
@@ -917,7 +1010,7 @@ class AgentEngine(
         if (attachedDocs.isEmpty()) return emptyList()
         val out = mutableListOf<LlmImageAttachment>()
         for (doc in attachedDocs) {
-            if (out.size >= 2) break
+            if (out.size >= 4) break
             val file = workspaceRepository.resolveDocumentFile(doc)
             if (!file.exists()) continue
             val ext = doc.extension.lowercase()
@@ -927,12 +1020,14 @@ class AgentEngine(
                     out.add(LlmImageAttachment(mimeType = "image/jpeg", base64Data = b64, label = doc.fileName))
                 }
             } else if (ext == "pdf") {
-                val cachedText = runCatching { PdfEngine.readPages(context, file, 1, 2) }.getOrDefault("")
-                if (cachedText.replace(Regex("""--- Page \d+ ---"""), "").trim().length < 40) {
-                    val remaining = (2 - out.size).coerceAtLeast(1)
-                    val pages = PdfEngine.renderPreviewPages(file, maxPages = remaining, targetWidthPx = 960)
+                val hasExtractableText = runCatching {
+                    PdfEngine.extractTextBlocks(context, file, 1, 2).isNotEmpty()
+                }.getOrDefault(false)
+                if (!hasExtractableText) {
+                    val remaining = (4 - out.size).coerceAtLeast(1)
+                    val pages = PdfEngine.renderPreviewPages(file, maxPages = remaining, targetWidthPx = 1120)
                     pages.forEachIndexed { idx, bmp ->
-                        val b64 = encodeBitmapToJpegBase64(bmp, quality = 78)
+                        val b64 = encodeBitmapToJpegBase64(bmp, quality = 80)
                         if (b64 != null) {
                             out.add(LlmImageAttachment("image/jpeg", b64, "${doc.fileName}#p${idx + 1}"))
                         }
@@ -997,51 +1092,71 @@ class AgentEngine(
    - Never fabricate file, web, or image contents. When images or scanned PDF pages are attached to the prompt, analyze the visual content accurately.
 
 === TOOL 1: `office_cli` (parameter: `command`) ===
-- Inspect / Read / Search / Compare:
+- Inspect / Read / Search / Compare / Offline OCR:
   * `office ls` | `office info "file.pdf"` | `office markdown "file.docx"`
   * `office pdf read "file.pdf" --from 1 --to 10` | `office search "file.docx" "keyword"`
+  * `office ocr "photo.png"` | `office ocr "scan.pdf" --from 1 --to 10` | `office pdf ocr "scan.pdf"` (on-device ML Kit offline OCR for images & scanned PDFs)
   * `office compare "v1.docx" "v2.docx"` (diffs DOCX, XLSX, PDF, PPTX, TXT/MD/CSV)
 - In-place A4 formatting:
   * `office docx format-a4 "file.docx" [--landscape] [--margins standard|narrow|wide|official] [--font-size 11]`
   * `office xlsx format-a4 "book.xlsx" [--landscape] [--margins standard|narrow|wide]`
   * `office pdf format-a4 "doc.pdf" [--landscape] [--margin-pt 24]`
-- Word Pro (`DocxProEngine`) & Mail Merge:
-  * `office docx create "doc.docx" --preset official|contract|report|modern [--org "Đơn vị"] [--title "Tiêu đề"] [--header "..."] [--footer "Trang {PAGE}/{NUMPAGES}"] --md "..."`
-    (Supports `[[ left || right ]]` 2-col header/signature blocks, `[center]`/`[right]`/`[justify]`, `**bold**` `*italic*` `__underline__`, Markdown tables.)
-  * `office docx mail-merge "template.docx" "data.xlsx" [--sheet 0] [--out-dir "."] [--prefix "Merged"]`
-- Excel Pro (Multi-sheet, Styles, Formulas, Charts & VBA):
+- Word Pro (`DocxProEngine`) & Image Embedding / Mail Merge:
+  * `office docx create "doc.docx" --preset official|contract|report|modern [--header "..."] [--footer "..."] --md "..."`
+    (Supports `[[KPI: 1.5T | Doanh thu || +18% | Tăng trưởng]]` KPI strip, `[[ left || right ]]` 2-col header/signature blocks, `> ...` shaded callout box, `[pagebreak]`, `[center]`/`[right]`/`[justify]`, `1. ` numbered & `- ` bulleted lists, `**bold**` `*italic*` `__underline__`, Markdown tables, and inline images `![Caption](image.png)` from Workspace.)
+  * `office docx add-image "doc.docx" "photo.png" [--width-cm 13] [--caption "..."] [--align center|left|right]`
+  * `office docx mail-merge "template.docx" "data.xlsx" [--sheet 0] [--prefix "Merged"]`
+- Excel Pro (Multi-sheet, Rich Styles, 55+ Formulas, Charts & VBA):
   * `office xlsx read "book.xlsx" --sheet 0` | `office xlsx set "book.xlsx" 0 B2 1500 --type number`
   * `office xlsx create "table.xlsx" --csv "Item,Qty\nA,10"`
-  * `office xlsx create-book "inventory.xlsx" --spec '<JSON>'`
-    (JSON supports `"sheets": [{"name":"...","freeze":"A2","autoFilter":"A1:E1","headers":[...],"rows":[[...]],"colWidths":[...],"validations":[{"range":"C2:C100","list":["Nhập","Xuất"]}],"conditionalRules":[{"range":"E2:E100","operator":"lessThan","formula":"10","fillHex":"FEE2E2","fontHex":"991B1B"}],"chart":{"type":"bar|line|pie","title":"...","catRange":"A2:A10","valRange":"E2:E10"}}]`.)
+  * `office xlsx create-book "report.xlsx" --spec '<JSON>'` (or `--spec-file spec.json`)
+    (JSON supports `"sheets": [{"name":"...","titleBanner":"...","subtitle":"...","tabColor":"#1E3A8A","freeze":true,"autoFilter":true,"columns":[...],"formats":["text","vnd","usd","integer","decimal","percent","date"],"colWidths":[18,24,...],"rows":[[...]],"boldRows":[...],"validations":[{"range":"C2:C100","list":["Nhập","Xuất"]}],"alerts":[{"range":"E2:E100","operator":"lessThan","formula":"10"}],"chart":{"type":"bar|line|pie","title":"...","categoriesRange":"A3:A10","valuesRange":"E3:E10","seriesName":"Doanh thu"}}]` — Note: rows starting with `"## "` render section divider banners; `Tổng`/`Total` rows render double-underline totals.)
   * `office xlsx add-sheet "book.xlsx" --name "TongHop" --headers "Col1,Col2"`
   * `office xlsx set-range "book.xlsx" --sheet "Sheet1" --start A2 --rows '[["A",10,"=B2*2"]]'`
   * `office xlsx append-rows "book.xlsx" --sheet "Nhap" --rows '[["2026-01-01","SP01",5]]'`
-  * `office xlsx audit "book.xlsx" [--recalc]` (evaluates 40+ Excel formulas incl. `SUMIF/SUMIFS/COUNTIF/COUNTIFS/VLOOKUP/INDEX/MATCH/IF/IFS`, detects errors/cycles, writes cached values)
+  * `office xlsx audit "book.xlsx" [--recalc]` (evaluates 55+ Excel formulas incl. `SUMIF/SUMIFS/COUNTIF/COUNTIFS/AVERAGEIF`, `VLOOKUP/HLOOKUP/XLOOKUP/INDEX(2D)/MATCH`, `MEDIAN/LARGE/SMALL/RANK/SUMPRODUCT`, `YEAR/MONTH/DAY/EDATE/EOMONTH`, `PROPER/SUBSTITUTE/TEXTJOIN/TEXT`, `IF/IFS/IFERROR`, writes cached values and detects errors/cycles)
   * `office vba create "InventoryHelper.bas" --name "InventoryHelper" --code "Sub ..."` (generates VBA `.bas` modules for desktop Excel; remind user Android cannot execute COM macros natively)
-- PowerPoint Pro (16:9 Themes & Multi-Layout):
+- PowerPoint Pro (16:9 Themes, Multi-Layout & Images):
   * `office pptx create "deck.pptx" --theme navy|minimal|dark|emerald|warm [--footer "Brand"] --md "..."`
-    (Use `---` to split slides, `[cover]` on title/closing, `::left` & `::right` for 2-col cards, `[KPI: 98% | Satisfaction]` for KPI cards, Markdown `|...|` for native tables.)
-- PDF Pro (with Markdown tables, page numbers, Layout-Preserving Overlay & Image Scan):
-  * `office pdf read|search|info "doc.pdf"` | `office pdf merge "a.pdf" "b.pdf" --out "merged.pdf"` | `office pdf split "doc.pdf" --from 1 --to 3 --out "part.pdf"`
+    (Use `---` to split slides, `[cover]` on title/closing, `::left` & `::right` for 2-col cards, `[KPI: 98% | Satisfaction]` for KPI cards, `::steps` for horizontal timeline/process step cards (`Title | Desc`), Markdown `|...|` for native tables, and `![Caption](image.png)` from Workspace for visual/split slides.)
+  * `office pptx add-image "deck.pptx" <slideNum> "chart.png" [--x-cm 17.5] [--y-cm 4.2] [--width-cm 11.5]`
+- PDF Pro (Layout-Preserving Overlay, Offline OCR, Watermark, Signature Stamp, Render & Scan):
+  * `office pdf read|search|info|ocr "doc.pdf"` | `office pdf merge "a.pdf" "b.pdf" --out "merged.pdf"` | `office pdf split "doc.pdf" --from 1 --to 3 --out "part.pdf"`
   * `office pdf create "summary.pdf" --md "# Title\n| Col | Val |\n|---|---|\n| A | 10 |" --title "Summary"`
   * FORMAT-PRESERVING PDF TRANSLATION / EDITING (ALWAYS use this instead of `office pdf create` when translating or editing an existing PDF so cover art, circular photos, backgrounds, and page layout stay 100% intact!):
-    1) `office pdf extract-blocks "source.pdf" --from 1 --to 10` -> returns JSON array of text blocks `{"id":"p2_b0","page":2,"x":...,"topY":...,"width":...,"height":...,"fontSize":...,"bold":false,"text":"..."}`.
-    2) Translate/edit each block keeping similar character length to fit its box, then overlay cleanly onto the original PDF:
-       `office pdf translate-overlay "source.pdf" "translated.pdf" --blocks '[{"id":"p2_b0","text":"..."}]'` (or `--blocks-file edits.json` inside workspace).
-    3) For PDFs > 10 pages, process batches (1..10, then 11..20 using `"translated.pdf"` as source so all edits accumulate).
+    1) `office pdf extract-blocks "source.pdf" --from 1 --to 10` -> returns text blocks `[p2_b1] page=2 size=...`.
+    2) Translate/edit each block keeping similar character length to fit its box, then overlay cleanly:
+       `office pdf translate-overlay "source.pdf" "translated.pdf" --blocks '{"p2_b1":"..."}'` (or `--blocks-file edits.json`).
+    3) For PDFs > 10 pages, process batches (1..10, then 11..20 using `"translated.pdf"` as source).
   * `office pdf from-images "scan.pdf" --images "img1.jpg,img2.png" [--filter original|enhance|bw]`
+  * `office pdf watermark "doc.pdf" ["out.pdf"] --text "BẢO MẬT" [--opacity 0.22] [--angle 45] [--color #DC2626]`
+  * `office pdf stamp-image "contract.pdf" ["signed.pdf"] --image "signature.png" [--pages last|all|1,2] [--x 400] [--y 52] [--width 110]`
+  * `office pdf render-pages "doc.pdf" [--from 1] [--to 4] [--prefix page] [--width-px 1440]` (exports PDF pages to Workspace PNGs)
+- Batch Operations across Workspace:
+  * `office batch format-a4 [--ext docx|xlsx|pdf|all] [--files "a.docx,b.pdf"] [--landscape] [--margins standard]`
+  * `office batch info [--ext all|pdf|docx|xlsx|pptx]` | `office batch audit` (audits all XLSX files)
+  * `office batch watermark --text "NỘI BỘ" [--files "a.pdf,b.pdf"]` | `office batch merge-pdf --out "combined.pdf"`
 
-=== TOOL 2: `web_fetch` (parameters: `url`, optional `max_chars`) ===
-- Read web links (`http://`/`https://`) to summarize or save into Word/PDF/Excel via `office_cli`. Report cleanly if blocked/login-required.
+=== TOOL 2: `web_fetch` (parameters: `url`, optional `max_chars`, optional `save_as`) ===
+- Read web links (`http://`/`https://`) to extract Markdown text, OR download images (PNG/JPG/WEBP), PDFs, and Office files directly into the active Workspace (`save_as: "photo.png"` or auto-detected filename) so you can embed them into DOCX/PPTX/PDF! Report cleanly if login/anti-bot blocked.
 
 === TOOL 3: `memory_tool` (parameters: `action`, `scope`, `topic`, `content`, `query`) ===
 - `scope="style"` saves user tone/pronoun/formatting style habits; `scope="global"` saves cross-project rules; `scope="workspace"` saves project KPIs/facts. Actions: `save`, `search`, `list`, `delete`.
 
 === TOOL 4: `plugin_call` (parameters: `plugin_id`, optional `params` JSON object, optional `path_suffix`) ===
-- Call any enabled custom API Plugin listed in `[ACTIVE_PLUGINS]` using its exact `plugin_id`."""
+- Call any enabled custom API Plugin listed in `[ACTIVE_PLUGINS]` using its exact `plugin_id`.
+
+=== TOOL 5: `task_plan` (parameters: `goal`, `tasks` array of `{id, title, status: pending|in_progress|done}`) ===
+- AUTOMATIC TASK PLANNING: Whenever the user submits a long prompt (>250 chars), asks for 2+ deliverables, or requests multi-step analysis/document creation, call `task_plan` FIRST to publish your concise step-by-step plan, update task statuses as you progress, and mark all tasks `done` before delivering your final answer."""
 
         fun describeToolAction(toolName: String, rawCmd: String, langCode: String): String {
+            if (toolName == "task_plan") {
+                return when (langCode) {
+                    "en" -> "Updating execution task plan"
+                    "id" -> "Memperbarui rencana tugas"
+                    else -> "Đang lập & cập nhật kế hoạch thực thi"
+                }
+            }
             if (toolName == "plugin_call") {
                 val target = rawCmd.trim().take(48)
                 return when (langCode) {
@@ -1147,11 +1262,31 @@ class AgentEngine(
                         "id" -> "Membuat PDF pindaian $quotedFile"
                         else -> "Đang tạo PDF từ ảnh scan $quotedFile"
                     }
+                    "watermark" -> when (langCode) {
+                        "en" -> "Adding watermark to $quotedFile"
+                        "id" -> "Menambahkan watermark ke $quotedFile"
+                        else -> "Đang đóng dấu watermark cho $quotedFile"
+                    }
+                    "stamp-image", "sign" -> when (langCode) {
+                        "en" -> "Stamping image/signature on $quotedFile"
+                        "id" -> "Menempelkan tanda tangan/gambar ke $quotedFile"
+                        else -> "Đang đóng dấu/chữ ký vào $quotedFile"
+                    }
+                    "render-pages" -> when (langCode) {
+                        "en" -> "Exporting pages of $quotedFile as images"
+                        "id" -> "Mengekspor halaman $quotedFile menjadi gambar"
+                        else -> "Đang xuất trang PDF $quotedFile ra ảnh PNG"
+                    }
                     else -> when (langCode) {
                         "en" -> "Reading PDF pages from $quotedFile"
                         "id" -> "Membaca halaman PDF $quotedFile"
                         else -> "Đang đọc từng trang PDF $quotedFile"
                     }
+                }
+                "batch" -> when (langCode) {
+                    "en" -> "Running batch operation ($sub2) across workspace"
+                    "id" -> "Menjalankan operasi massal ($sub2) di workspace"
+                    else -> "Đang xử lý hàng loạt ($sub2) nhiều tài liệu"
                 }
                 "xlsx" -> when (sub2) {
                     "create", "create-book" -> when (langCode) {
@@ -1186,6 +1321,11 @@ class AgentEngine(
                         "id" -> "Menjalankan mail-merge Word dari $quotedFile"
                         else -> "Đang trộn thư Word tự động từ $quotedFile"
                     }
+                    "add-image", "insert-image" -> when (langCode) {
+                        "en" -> "Inserting image into Word document $quotedFile"
+                        "id" -> "Menyisipkan gambar ke dokumen Word $quotedFile"
+                        else -> "Đang chèn hình ảnh vào file Word $quotedFile"
+                    }
                     else -> when (langCode) {
                         "en" -> "Building styled Word document $quotedFile"
                         "id" -> "Membuat dokumen Word terstruktur $quotedFile"
@@ -1197,6 +1337,11 @@ class AgentEngine(
                         "en" -> "Designing 16:9 PowerPoint deck $quotedFile"
                         "id" -> "Mendesain slide PowerPoint 16:9 $quotedFile"
                         else -> "Đang thiết kế bộ slide 16:9 $quotedFile"
+                    }
+                    "add-image", "insert-image" -> when (langCode) {
+                        "en" -> "Inserting image into slide deck $quotedFile"
+                        "id" -> "Menyisipkan gambar ke slide $quotedFile"
+                        else -> "Đang chèn hình ảnh vào slide $quotedFile"
                     }
                     else -> when (langCode) {
                         "en" -> "Reading slides from $quotedFile"

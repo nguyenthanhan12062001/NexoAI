@@ -2,9 +2,15 @@ package com.example.office
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.w3c.dom.Document
 import org.w3c.dom.Element
 import org.w3c.dom.Node
@@ -29,8 +35,13 @@ data class WorkbookSpec(
 data class SheetSpec(
     val name: String,
     val columns: List<String> = emptyList(),
-    val formats: List<String> = emptyList(), // text | currency | decimal | percent | date
+    val formats: List<String> = emptyList(), // text | currency | vnd | usd | integer | decimal | percent | date
+    val colWidths: List<Int> = emptyList(),
     val rows: List<List<JsonPrimitive>> = emptyList(),
+    val titleBanner: String = "",
+    val subtitle: String = "",
+    val tabColor: String = "",
+    val boldRows: List<Int> = emptyList(),
     val freezeHeader: Boolean = true,
     val autoFilter: Boolean = true,
     val validations: List<ValidationSpec> = emptyList(),
@@ -58,6 +69,15 @@ data class ChartSpec(
     val categoriesRange: String, // e.g. "A2:A10"
     val valuesRange: String, // e.g. "B2:B10"
     val seriesName: String = "Value",
+)
+
+data class XlsxChartPreviewData(
+    val sheetName: String,
+    val chartType: String, // bar | line | pie
+    val title: String,
+    val seriesName: String,
+    val categories: List<String>,
+    val values: List<Double>,
 )
 
 object XlsxProEngine {
@@ -95,8 +115,81 @@ object XlsxProEngine {
         return parsed.map { m -> (0 until colCount).map { c -> m[c].orEmpty() } }
     }
 
+    private fun normalizeWorkbookJson(specJson: String): WorkbookSpec {
+        val rootEl = json.parseToJsonElement(specJson.trim())
+        val rawSheets: JsonArray = when (rootEl) {
+            is JsonArray -> rootEl
+            is JsonObject -> rootEl["sheets"]?.jsonArray
+                ?: throw IllegalArgumentException("Workbook JSON must contain 'sheets' array.")
+            else -> throw IllegalArgumentException("Invalid Workbook JSON root.")
+        }
+        val normalizedSheets = rawSheets.mapIndexed { idx, el ->
+            val obj = el.jsonObject
+            val map = LinkedHashMap<String, JsonElement>(obj)
+            // Alias: headers -> columns
+            if (!map.containsKey("columns") && map.containsKey("headers")) {
+                map["columns"] = map.getValue("headers")
+            }
+            if (!map.containsKey("name")) {
+                map["name"] = JsonPrimitive("Sheet${idx + 1}")
+            }
+            // Alias: freeze -> freezeHeader
+            if (!map.containsKey("freezeHeader") && map.containsKey("freeze")) {
+                map["freezeHeader"] = map.getValue("freeze")
+            }
+            // Alias: autoFilter string ("A1:E1") -> true
+            map["autoFilter"]?.let { af ->
+                if (af is JsonPrimitive && af.isString) {
+                    map["autoFilter"] = JsonPrimitive(af.content.isNotBlank() && !af.content.equals("false", true))
+                }
+            }
+            // Alias: conditionalRules -> alerts
+            if (!map.containsKey("alerts") && map.containsKey("conditionalRules")) {
+                map["alerts"] = map.getValue("conditionalRules")
+            }
+            // Alias: validations[*].list array -> formula CSV
+            map["validations"]?.let { valEl ->
+                if (valEl is JsonArray) {
+                    val normVals = valEl.map { item ->
+                        val vObj = item.jsonObject
+                        val vMap = LinkedHashMap<String, JsonElement>(vObj)
+                        if (!vMap.containsKey("formula") && vMap.containsKey("list")) {
+                            val listEl = vMap.getValue("list")
+                            val csv = if (listEl is JsonArray) {
+                                listEl.joinToString(",") { it.jsonPrimitive.content }
+                            } else {
+                                listEl.jsonPrimitive.content
+                            }
+                            vMap["formula"] = JsonPrimitive("\"$csv\"")
+                        }
+                        JsonObject(vMap)
+                    }
+                    map["validations"] = JsonArray(normVals)
+                }
+            }
+            // Alias: chart.catRange / valRange / series -> categoriesRange / valuesRange / seriesName
+            map["chart"]?.let { chEl ->
+                if (chEl is JsonObject) {
+                    val cMap = LinkedHashMap<String, JsonElement>(chEl)
+                    if (!cMap.containsKey("categoriesRange") && cMap.containsKey("catRange")) {
+                        cMap["categoriesRange"] = cMap.getValue("catRange")
+                    }
+                    if (!cMap.containsKey("valuesRange") && cMap.containsKey("valRange")) {
+                        cMap["valuesRange"] = cMap.getValue("valRange")
+                    }
+                    if (!cMap.containsKey("seriesName") && cMap.containsKey("series")) {
+                        cMap["seriesName"] = cMap.getValue("series")
+                    }
+                    map["chart"] = JsonObject(cMap)
+                }
+            }
+            JsonObject(map)
+        }
+        return json.decodeFromJsonElement(WorkbookSpec.serializer(), JsonObject(mapOf("sheets" to JsonArray(normalizedSheets))))
+    }
+
     fun createWorkbookFromJsonSpec(specJson: String, outFile: File): XlsxAuditReport {
-        val spec = json.decodeFromString<WorkbookSpec>(specJson)
+        val spec = normalizeWorkbookJson(specJson)
         if (spec.sheets.isEmpty()) throw IllegalArgumentException("Workbook spec must contain at least 1 sheet.")
 
         val entries = LinkedHashMap<String, ByteArray>()
@@ -360,52 +453,102 @@ object XlsxProEngine {
     }
 
     private fun buildSheetXml(spec: SheetSpec, chartIdx: Int): String {
-        val allColsCount = maxOf(spec.columns.size, spec.rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+        val allColsCount = maxOf(
+            spec.columns.size,
+            spec.colWidths.size,
+            spec.rows.maxOfOrNull { it.size } ?: 0,
+        ).coerceAtLeast(1)
         val colWidths = IntArray(allColsCount) { 14 }
         spec.columns.forEachIndexed { c, h -> colWidths[c] = maxOf(colWidths[c], (h.length + 5).coerceIn(12, 42)) }
         spec.rows.forEach { row ->
             row.forEachIndexed { c, cell ->
-                if (c < allColsCount && !cell.content.startsWith("=")) {
-                    colWidths[c] = maxOf(colWidths[c], (cell.content.length + 4).coerceIn(12, 42))
+                if (c < allColsCount) {
+                    val fmt = spec.formats.getOrNull(c)?.lowercase().orEmpty()
+                    val isMoneyFmt = fmt in listOf("currency", "vnd", "usd", "decimal", "integer")
+                    val estLen = if (cell.content.startsWith("=")) (if (isMoneyFmt) 16 else 13) else cell.content.length + 4
+                    colWidths[c] = maxOf(colWidths[c], estLen.coerceIn(12, 42))
                 }
             }
+        }
+        spec.colWidths.forEachIndexed { c, w ->
+            if (c < allColsCount && w > 0) colWidths[c] = w.coerceIn(6, 60)
         }
         val colsXml = (0 until allColsCount).joinToString("") { c ->
             """<col min="${c + 1}" max="${c + 1}" width="${colWidths[c]}" customWidth="1"/>"""
         }
 
+        val lastCol = colIndexToLetters(allColsCount - 1)
         val sheetData = StringBuilder()
+        val merges = mutableListOf<String>()
         var currentRow = 1
+
+        if (spec.titleBanner.isNotBlank()) {
+            sheetData.append("""<row r="$currentRow" ht="30" customHeight="1">""")
+            sheetData.append("""<c r="A$currentRow" s="11" t="inlineStr"><is><t>${xmlEscape(spec.titleBanner)}</t></is></c>""")
+            for (c in 1 until allColsCount) {
+                sheetData.append("""<c r="${colIndexToLetters(c)}$currentRow" s="11"/>""")
+            }
+            sheetData.append("</row>")
+            if (allColsCount > 1) merges.add("A$currentRow:$lastCol$currentRow")
+            currentRow++
+        }
+
+        if (spec.subtitle.isNotBlank()) {
+            sheetData.append("""<row r="$currentRow" ht="20" customHeight="1">""")
+            sheetData.append("""<c r="A$currentRow" s="12" t="inlineStr"><is><t>${xmlEscape(spec.subtitle)}</t></is></c>""")
+            for (c in 1 until allColsCount) {
+                sheetData.append("""<c r="${colIndexToLetters(c)}$currentRow" s="12"/>""")
+            }
+            sheetData.append("</row>")
+            if (allColsCount > 1) merges.add("A$currentRow:$lastCol$currentRow")
+            currentRow++
+        }
+
+        val headerRowNum = currentRow
         if (spec.columns.isNotEmpty()) {
-            sheetData.append("""<row r="1" ht="24" customHeight="1">""")
+            sheetData.append("""<row r="$headerRowNum" ht="26" customHeight="1">""")
             spec.columns.forEachIndexed { cIdx, title ->
-                val ref = "${colIndexToLetters(cIdx)}1"
+                val ref = "${colIndexToLetters(cIdx)}$headerRowNum"
                 sheetData.append("""<c r="$ref" s="1" t="inlineStr"><is><t>${xmlEscape(title)}</t></is></c>""")
             }
             sheetData.append("</row>")
-            currentRow = 2
+            currentRow++
         }
 
         spec.rows.forEachIndexed { rIdx, row ->
             val rNum = currentRow + rIdx
             val isZebra = rIdx % 2 == 1
-            val isTotalRow = row.firstOrNull()?.content?.contains("Tổng", true) == true ||
-                row.firstOrNull()?.content?.contains("Total", true) == true
-            sheetData.append("""<row r="$rNum" ht="20" customHeight="1">""")
+            val firstText = row.firstOrNull()?.content?.trim().orEmpty()
+            val isSectionRow = firstText.startsWith("## ")
+            val isTotalRow = !isSectionRow && (
+                rIdx in spec.boldRows ||
+                    firstText.contains("Tổng", true) ||
+                    firstText.contains("Total", true) ||
+                    firstText.contains("Cộng", true)
+                )
+            val rowHt = if (isTotalRow || isSectionRow) 23 else 20
+            sheetData.append("""<row r="$rNum" ht="$rowHt" customHeight="1">""")
             row.forEachIndexed { cIdx, prim ->
                 val ref = "${colIndexToLetters(cIdx)}$rNum"
                 val fmt = spec.formats.getOrNull(cIdx)?.lowercase().orEmpty()
-                val raw = prim.content
+                val raw = if (isSectionRow && cIdx == 0) prim.content.trim().removePrefix("## ").trim() else prim.content
                 val num = if (prim.isString) raw.toDoubleOrNull() else prim.doubleOrNull
                 val boolVal = if (!prim.isString) prim.booleanOrNull else null
 
                 val styleId = when {
-                    isTotalRow -> 9
-                    fmt == "currency" -> if (isZebra) 8 else 3
+                    isSectionRow -> 15
+                    isTotalRow -> when {
+                        fmt == "percent" -> 17
+                        fmt == "usd" -> 18
+                        num != null || raw.startsWith("=") || fmt in listOf("currency", "vnd", "decimal", "integer", "int") -> 16
+                        else -> 9
+                    }
+                    fmt == "usd" -> 13
+                    fmt == "currency" || fmt == "vnd" || fmt == "integer" || fmt == "int" -> if (isZebra) 8 else 3
                     fmt == "decimal" -> 4
                     fmt == "percent" -> 5
                     fmt == "date" -> 6
-                    num != null -> if (isZebra) 8 else 3
+                    num != null || raw.startsWith("=") -> if (isZebra) 8 else 3
                     else -> if (isZebra) 7 else 2
                 }
                 when {
@@ -426,16 +569,27 @@ object XlsxProEngine {
             sheetData.append("</row>")
         }
 
+        val cleanTabHex = spec.tabColor.trim().removePrefix("#").uppercase().takeIf { it.matches(Regex("^[0-9A-F]{6}$")) }
+        val sheetPrXml = if (cleanTabHex != null) {
+            """<sheetPr><tabColor rgb="FF$cleanTabHex"/><pageSetUpPr fitToPage="1"/></sheetPr>"""
+        } else {
+            """<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>"""
+        }
+
         val sheetViews = if (spec.freezeHeader && spec.columns.isNotEmpty()) {
-            """<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>"""
+            """<sheetViews><sheetView workbookViewId="0"><pane ySplit="$headerRowNum" topLeftCell="A${headerRowNum + 1}" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>"""
         } else {
             ""
         }
 
-        val lastCol = colIndexToLetters(allColsCount - 1)
-        val lastRow = (currentRow + spec.rows.size - 1).coerceAtLeast(1)
+        val lastRow = (currentRow + spec.rows.size - 1).coerceAtLeast(headerRowNum)
         val autoFilterXml = if (spec.autoFilter && spec.columns.isNotEmpty()) {
-            """<autoFilter ref="A1:$lastCol$lastRow"/>"""
+            """<autoFilter ref="A$headerRowNum:$lastCol$lastRow"/>"""
+        } else {
+            ""
+        }
+        val mergeCellsXml = if (merges.isNotEmpty()) {
+            """<mergeCells count="${merges.size}">${merges.joinToString("") { """<mergeCell ref="$it"/>""" }}</mergeCells>"""
         } else {
             ""
         }
@@ -457,11 +611,12 @@ object XlsxProEngine {
 
         return """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>
+  $sheetPrXml
   $sheetViews
   <cols>$colsXml</cols>
   <sheetData>$sheetData</sheetData>
   $autoFilterXml
+  $mergeCellsXml
   $cfXml
   $dvXml
   <pageMargins left="0.5" right="0.5" top="0.7" bottom="0.7" header="0.3" footer="0.3"/>
@@ -472,26 +627,32 @@ object XlsxProEngine {
 
     private fun buildRichStylesXml(): String = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <numFmts count="3">
+  <numFmts count="4">
     <numFmt numFmtId="164" formatCode="#,##0"/>
     <numFmt numFmtId="165" formatCode="#,##0.00"/>
     <numFmt numFmtId="166" formatCode="yyyy-mm-dd"/>
+    <numFmt numFmtId="167" formatCode="${'$'}#,##0.00"/>
   </numFmts>
-  <fonts count="4">
+  <fonts count="7">
     <font><sz val="11"/><name val="Calibri"/></font>
     <font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
     <font><b/><sz val="11"/><color rgb="FF0F172A"/><name val="Calibri"/></font>
     <font><b/><sz val="11"/><color rgb="FF991B1B"/><name val="Calibri"/></font>
+    <font><b/><sz val="14"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
+    <font><i/><sz val="10"/><color rgb="FF475569"/><name val="Calibri"/></font>
+    <font><b/><sz val="11"/><color rgb="FF1E3A8A"/><name val="Calibri"/></font>
   </fonts>
-  <fills count="6">
+  <fills count="8">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="gray125"/></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FF1E3A8A"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFF8FAFC"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFE2E8F0"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFFEE2E2"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF0F172A"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFDBEAFE"/></patternFill></fill>
   </fills>
-  <borders count="2">
+  <borders count="3">
     <border><left/><right/><top/><bottom/><diagonal/></border>
     <border>
       <left style="thin"><color rgb="FFCBD5E1"/></left>
@@ -500,9 +661,16 @@ object XlsxProEngine {
       <bottom style="thin"><color rgb="FFCBD5E1"/></bottom>
       <diagonal/>
     </border>
+    <border>
+      <left style="thin"><color rgb="FF94A3B8"/></left>
+      <right style="thin"><color rgb="FF94A3B8"/></right>
+      <top style="thin"><color rgb="FF1E3A8A"/></top>
+      <bottom style="double"><color rgb="FF1E3A8A"/></bottom>
+      <diagonal/>
+    </border>
   </borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-  <cellXfs count="11">
+  <cellXfs count="19">
     <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
     <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
     <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
@@ -512,8 +680,16 @@ object XlsxProEngine {
     <xf numFmtId="166" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
     <xf numFmtId="0" fontId="0" fillId="3" borderId="1" xfId="0" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
     <xf numFmtId="164" fontId="0" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
-    <xf numFmtId="164" fontId="2" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="2" fillId="4" borderId="2" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
     <xf numFmtId="164" fontId="3" fillId="5" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="4" fillId="6" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="5" fillId="3" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="167" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="0" fontId="6" fillId="7" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center"/></xf>
+    <xf numFmtId="164" fontId="2" fillId="4" borderId="2" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="10" fontId="2" fillId="4" borderId="2" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
+    <xf numFmtId="167" fontId="2" fillId="4" borderId="2" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf>
   </cellXfs>
   <dxfs count="1">
     <dxf><font><b/><color rgb="FF991B1B"/></font><fill><patternFill patternType="solid"><bgColor rgb="FFFEE2E2"/></patternFill></fill></dxf>
@@ -632,6 +808,110 @@ object XlsxProEngine {
             setOutputProperty(OutputKeys.STANDALONE, "yes")
         }.transform(DOMSource(doc), StreamResult(out))
         return out.toByteArray()
+    }
+
+    fun parseChartsForPreview(file: File): List<XlsxChartPreviewData> {
+        val entries = runCatching { readZip(file) }.getOrNull() ?: return emptyList()
+        val chartEntries = entries.keys
+            .filter { it.matches(Regex("""xl/charts/chart\d+\.xml""")) }
+            .sortedBy { it.removePrefix("xl/charts/chart").removeSuffix(".xml").toIntOrNull() ?: 0 }
+        if (chartEntries.isEmpty()) return emptyList()
+
+        val gridsBySheet = HashMap<String, List<List<String>>>()
+        val sheetList = runCatching { KotlinOoxmlEngine.listXlsxSheets(file) }.getOrDefault(emptyList())
+
+        fun readSheetRangeStrings(sheetName: String, rangePart: String): List<String> {
+            val grid = gridsBySheet.getOrPut(sheetName) {
+                runCatching { readSheetAsGrid(file, sheetName, maxRows = 400) }.getOrDefault(emptyList())
+            }
+            if (grid.isEmpty()) return emptyList()
+            val clean = rangePart.replace("$", "").trim()
+            val parts = clean.split(":", limit = 2)
+            val sRc = XlsxFormulaEngine.parseCellRef(parts.getOrNull(0).orEmpty()) ?: return emptyList()
+            val eRc = parts.getOrNull(1)?.let { XlsxFormulaEngine.parseCellRef(it) } ?: sRc
+            val out = mutableListOf<String>()
+            for (r in minOf(sRc.first, eRc.first)..maxOf(sRc.first, eRc.first)) {
+                for (c in minOf(sRc.second, eRc.second)..maxOf(sRc.second, eRc.second)) {
+                    val v = grid.getOrNull(r - 1)?.getOrNull(c).orEmpty()
+                    out.add(v)
+                }
+            }
+            return out
+        }
+
+        return chartEntries.mapNotNull { path ->
+            runCatching {
+                val doc = parseXml(entries[path]!!)
+                val chartType = when {
+                    doc.getElementsByTagNameNS("*", "pieChart").length > 0 ||
+                        doc.getElementsByTagNameNS("*", "pie3DChart").length > 0 ||
+                        doc.getElementsByTagNameNS("*", "doughnutChart").length > 0 -> "pie"
+                    doc.getElementsByTagNameNS("*", "lineChart").length > 0 ||
+                        doc.getElementsByTagNameNS("*", "line3DChart").length > 0 ||
+                        doc.getElementsByTagNameNS("*", "areaChart").length > 0 -> "line"
+                    else -> "bar"
+                }
+                val titleNodes = doc.getElementsByTagNameNS("*", "title")
+                val title = if (titleNodes.length > 0) {
+                    val ts = (titleNodes.item(0) as Element).getElementsByTagNameNS("*", "t")
+                    (0 until ts.length).joinToString("") { ts.item(it).textContent.orEmpty() }.trim()
+                } else ""
+
+                val serNode = doc.getElementsByTagNameNS("*", "ser").item(0) as? Element ?: return@runCatching null
+                val txNode = serNode.getElementsByTagNameNS("*", "tx").item(0) as? Element
+                val seriesName = txNode?.getElementsByTagNameNS("*", "v")?.item(0)?.textContent?.trim().orEmpty()
+                    .ifBlank { "Series 1" }
+
+                val catNode = serNode.getElementsByTagNameNS("*", "cat").item(0) as? Element
+                val valNode = serNode.getElementsByTagNameNS("*", "val").item(0) as? Element
+
+                val catFormula = catNode?.getElementsByTagNameNS("*", "f")?.item(0)?.textContent?.trim().orEmpty()
+                val valFormula = valNode?.getElementsByTagNameNS("*", "f")?.item(0)?.textContent?.trim().orEmpty()
+
+                val defaultSheet = sheetList.firstOrNull()?.name ?: "Sheet1"
+                fun splitRef(f: String): Pair<String, String> {
+                    val bang = f.indexOf('!')
+                    return if (bang >= 0) {
+                        f.substring(0, bang).trim().trim('\'') to f.substring(bang + 1).trim()
+                    } else {
+                        defaultSheet to f.trim()
+                    }
+                }
+
+                val (catSheet, catRange) = splitRef(catFormula)
+                val (valSheet, valRange) = splitRef(valFormula)
+
+                var cats = if (catRange.isNotBlank()) readSheetRangeStrings(catSheet, catRange) else emptyList()
+                if (cats.isEmpty() && catNode != null) {
+                    val pts = catNode.getElementsByTagNameNS("*", "v")
+                    cats = (0 until pts.length).map { pts.item(it).textContent.orEmpty() }
+                }
+
+                var rawVals = if (valRange.isNotBlank()) readSheetRangeStrings(valSheet, valRange) else emptyList()
+                if (rawVals.isEmpty() && valNode != null) {
+                    val pts = valNode.getElementsByTagNameNS("*", "v")
+                    rawVals = (0 until pts.length).map { pts.item(it).textContent.orEmpty() }
+                }
+
+                val nums = rawVals.map { raw ->
+                    raw.replace(",", "").replace("$", "").replace("%", "").trim().toDoubleOrNull() ?: 0.0
+                }
+                if (nums.isEmpty()) return@runCatching null
+
+                val count = minOf(nums.size, if (cats.isEmpty()) nums.size else cats.size)
+                val finalCats = (0 until count).map { i -> cats.getOrNull(i)?.ifBlank { "#${i + 1}" } ?: "#${i + 1}" }
+                val finalVals = nums.take(count)
+
+                XlsxChartPreviewData(
+                    sheetName = valSheet,
+                    chartType = chartType,
+                    title = title.ifBlank { seriesName },
+                    seriesName = seriesName,
+                    categories = finalCats,
+                    values = finalVals,
+                )
+            }.getOrNull()
+        }
     }
 
     private fun xmlEscape(text: String): String = text

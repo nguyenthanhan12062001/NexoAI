@@ -5,6 +5,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.File
 import java.net.InetAddress
 
 data class WebFetchResult(
@@ -14,11 +15,19 @@ data class WebFetchResult(
     val content: String,
     val truncated: Boolean,
     val warning: String? = null,
+    val savedFileName: String? = null,
+    val savedBytes: Long = 0L,
+    val mimeType: String = "text/plain",
 )
 
 class WebFetcher(private val okHttpClient: OkHttpClient) {
 
-    suspend fun fetchUrl(rawUrl: String, maxChars: Int = 20_000): Result<WebFetchResult> =
+    suspend fun fetchUrl(
+        rawUrl: String,
+        maxChars: Int = 20_000,
+        workspaceDir: File? = null,
+        saveAs: String? = null,
+    ): Result<WebFetchResult> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val trimmed = rawUrl.trim()
@@ -43,7 +52,7 @@ class WebFetcher(private val okHttpClient: OkHttpClient) {
                         "User-Agent",
                         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
                     )
-                    .header("Accept", "text/html,application/xhtml+xml,text/plain,application/json,text/markdown;q=0.9,*/*;q=0.5")
+                    .header("Accept", "text/html,application/xhtml+xml,application/pdf,image/*,application/json,text/plain;q=0.9,*/*;q=0.8")
                     .header("Accept-Language", "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7")
                     .build()
 
@@ -56,18 +65,41 @@ class WebFetcher(private val okHttpClient: OkHttpClient) {
                     }
 
                     val contentType = response.header("Content-Type").orEmpty().lowercase()
-                    if (
-                        contentType.isNotBlank() &&
-                        !contentType.contains("text/") &&
-                        !contentType.contains("html") &&
-                        !contentType.contains("xml") &&
-                        !contentType.contains("json") &&
-                        !contentType.contains("javascript")
-                    ) {
-                        throw IllegalStateException("Liên kết trả về định dạng không phải trang web văn bản ($contentType).")
-                    }
+                    val cleanMime = contentType.substringBefore(';').trim()
+                    val isTextLike = contentType.isBlank() ||
+                        contentType.contains("text/") ||
+                        contentType.contains("html") ||
+                        contentType.contains("xml") ||
+                        contentType.contains("json") ||
+                        contentType.contains("javascript")
 
                     val body = response.body ?: throw IllegalStateException("Trang web không có nội dung phản hồi.")
+
+                    if (!isTextLike) {
+                        val dir = workspaceDir
+                            ?: throw IllegalStateException("Liên kết trả về file nhị phân ($cleanMime) nhưng không có workspace để lưu.")
+                        dir.mkdirs()
+                        val targetName = resolveSafeDownloadName(
+                            saveAs = saveAs,
+                            contentDisposition = response.header("Content-Disposition"),
+                            finalUrl = response.request.url,
+                            mimeType = cleanMime,
+                        )
+                        val outFile = File(dir, targetName)
+                        val rawBytes = readLimitedBytes(body.byteStream(), maxBytes = 15 * 1024 * 1024)
+                        outFile.writeBytes(rawBytes)
+                        return@use WebFetchResult(
+                            url = normalized,
+                            finalUrl = finalUrl,
+                            title = targetName,
+                            content = "Đã tải tệp nhị phân '$targetName' (${rawBytes.size} bytes, $cleanMime) vào Workspace.",
+                            truncated = false,
+                            savedFileName = targetName,
+                            savedBytes = rawBytes.size.toLong(),
+                            mimeType = cleanMime.ifBlank { "application/octet-stream" },
+                        )
+                    }
+
                     val rawBytes = readLimitedBytes(body.byteStream(), maxBytes = 2 * 1024 * 1024)
                     val rawText = rawBytes.toString(Charsets.UTF_8)
 
@@ -86,6 +118,23 @@ class WebFetcher(private val okHttpClient: OkHttpClient) {
                         cleanBody
                     }
 
+                    var savedName: String? = null
+                    var savedLen = 0L
+                    if (!saveAs.isNullOrBlank() && workspaceDir != null) {
+                        workspaceDir.mkdirs()
+                        val safeName = resolveSafeDownloadName(
+                            saveAs = saveAs,
+                            contentDisposition = null,
+                            finalUrl = response.request.url,
+                            mimeType = if (isHtml) "text/markdown" else cleanMime,
+                        )
+                        val outFile = File(workspaceDir, safeName)
+                        val textToWrite = if (cleanBody.isNotBlank()) cleanBody else rawText
+                        outFile.writeText(textToWrite)
+                        savedName = safeName
+                        savedLen = outFile.length()
+                    }
+
                     WebFetchResult(
                         url = normalized,
                         finalUrl = finalUrl,
@@ -93,10 +142,55 @@ class WebFetcher(private val okHttpClient: OkHttpClient) {
                         content = finalContent.ifBlank { "(Không trích xuất được văn bản hiển thị từ trang web này)" },
                         truncated = truncated,
                         warning = warning,
+                        savedFileName = savedName,
+                        savedBytes = savedLen,
+                        mimeType = cleanMime.ifBlank { "text/html" },
                     )
                 }
             }
         }
+
+    private fun resolveSafeDownloadName(
+        saveAs: String?,
+        contentDisposition: String?,
+        finalUrl: okhttp3.HttpUrl,
+        mimeType: String,
+    ): String {
+        val rawCandidate = saveAs?.trim()?.takeIf { it.isNotEmpty() }
+            ?: contentDisposition?.let { disp ->
+                Regex("""filename\*?=([^;]+)""", RegexOption.IGNORE_CASE).find(disp)
+                    ?.groupValues?.getOrNull(1)
+                    ?.trim()?.trim('"', '\'')
+                    ?.removePrefix("UTF-8''")
+                    ?.removePrefix("utf-8''")
+            }
+            ?: finalUrl.pathSegments.lastOrNull { it.isNotBlank() }
+            ?: "download"
+
+        val base = rawCandidate.substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("""[^A-Za-z0-9._\-\p{L} ]+"""), "_")
+            .trim()
+            .ifBlank { "download_${System.currentTimeMillis()}" }
+
+        val hasExt = base.contains('.') && base.substringAfterLast('.').length in 2..6
+        if (hasExt) return base
+
+        val ext = when {
+            mimeType.contains("pdf") -> "pdf"
+            mimeType.contains("png") -> "png"
+            mimeType.contains("jpeg") || mimeType.contains("jpg") -> "jpg"
+            mimeType.contains("webp") -> "webp"
+            mimeType.contains("gif") -> "gif"
+            mimeType.contains("wordprocessingml") -> "docx"
+            mimeType.contains("spreadsheetml") -> "xlsx"
+            mimeType.contains("presentationml") -> "pptx"
+            mimeType.contains("csv") -> "csv"
+            mimeType.contains("json") -> "json"
+            mimeType.contains("markdown") -> "md"
+            else -> "bin"
+        }
+        return "$base.$ext"
+    }
 
     private fun validatePublicHost(host: String) {
         val lower = host.lowercase()

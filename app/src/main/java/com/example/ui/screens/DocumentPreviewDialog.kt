@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -12,6 +13,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -35,6 +38,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
@@ -63,8 +67,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -83,6 +96,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.office.KotlinOoxmlEngine
 import com.example.office.OfficeCliExecutor
 import com.example.office.SlidePreviewCard
+import com.example.office.XlsxChartPreviewData
 import com.example.ui.components.DocumentTypeBadge
 import com.example.ui.components.MarkdownText
 import com.example.ui.i18n.LocalAppStrings
@@ -90,6 +104,7 @@ import com.example.ui.theme.LocalNexoColors
 import com.example.ui.theme.NexoDanger
 import com.example.ui.viewmodel.DocumentPreviewState
 import kotlinx.coroutines.launch
+import java.text.DecimalFormat
 import kotlin.math.roundToInt
 
 @Composable
@@ -519,11 +534,13 @@ private fun PdfPreviewViewer(state: DocumentPreviewState) {
     }
 }
 
+private enum class XlsxPreviewTab { TABLE, CHARTS, MARKDOWN }
+
 @Composable
 private fun SpreadsheetPreviewViewer(state: DocumentPreviewState) {
     val colors = LocalNexoColors.current
     val strings = LocalAppStrings.current
-    var showMarkdown by remember(state.document.id) { mutableStateOf(false) }
+    var activeTab by remember(state.document.id) { mutableStateOf(XlsxPreviewTab.TABLE) }
     var activeSheetIndex by remember(state.document.id) { mutableIntStateOf(0) }
     var selectedCell by remember(state.document.id) { mutableStateOf<Pair<String, String>?>(null) }
 
@@ -541,16 +558,24 @@ private fun SpreadsheetPreviewViewer(state: DocumentPreviewState) {
             PreviewModeChip(
                 icon = Icons.Rounded.TableChart,
                 label = strings.previewTableView,
-                selected = !showMarkdown,
-                onClick = { showMarkdown = false },
+                selected = activeTab == XlsxPreviewTab.TABLE,
+                onClick = { activeTab = XlsxPreviewTab.TABLE },
             )
+            if (state.xlsxCharts.isNotEmpty()) {
+                PreviewModeChip(
+                    icon = Icons.Rounded.BarChart,
+                    label = "${strings.previewChartsView} (${state.xlsxCharts.size})",
+                    selected = activeTab == XlsxPreviewTab.CHARTS,
+                    onClick = { activeTab = XlsxPreviewTab.CHARTS },
+                )
+            }
             PreviewModeChip(
                 icon = Icons.Rounded.Description,
                 label = strings.previewMarkdownView,
-                selected = showMarkdown,
-                onClick = { showMarkdown = true },
+                selected = activeTab == XlsxPreviewTab.MARKDOWN,
+                onClick = { activeTab = XlsxPreviewTab.MARKDOWN },
             )
-            if (state.spreadsheetSheets.size > 1 && !showMarkdown) {
+            if (state.spreadsheetSheets.size > 1 && activeTab == XlsxPreviewTab.TABLE) {
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.weight(1f),
@@ -580,117 +605,445 @@ private fun SpreadsheetPreviewViewer(state: DocumentPreviewState) {
             }
         }
 
-        selectedCell?.let { (ref, valText) ->
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 6.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(colors.surfaceElevated)
-                    .border(1.dp, colors.accentSecondary.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-            ) {
-                Text(
-                    text = ref,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.accentSecondary,
-                    fontWeight = FontWeight.Bold,
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = valText.ifEmpty { "(trống)" },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.textPrimary,
-                )
+        if (activeTab == XlsxPreviewTab.TABLE) {
+            selectedCell?.let { (ref, valText) ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surfaceElevated)
+                        .border(1.dp, colors.accentSecondary.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = ref,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.accentSecondary,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = valText.ifEmpty { "(trống)" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textPrimary,
+                    )
+                }
             }
         }
 
-        if (showMarkdown) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState()),
-            ) {
-                MarkdownText(markdown = state.textContent.ifBlank { "(Không có dữ liệu)" })
-                Spacer(Modifier.height(24.dp))
-            }
-        } else {
-            val colCount = activeSheet.rows.maxOfOrNull { it.size } ?: 0
-            val horizScroll = rememberScrollState()
-            if (colCount == 0) {
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    Text("(Sheet trống)", style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
-                }
-            } else {
-                LazyColumn(
+        when (activeTab) {
+            XlsxPreviewTab.MARKDOWN -> {
+                Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.surface)
-                        .border(1.dp, colors.border, RoundedCornerShape(12.dp)),
+                        .verticalScroll(rememberScrollState()),
                 ) {
-                    item(key = "header_${activeSheet.name}") {
-                        Row(
-                            modifier = Modifier
-                                .horizontalScroll(horizScroll)
-                                .background(colors.surfaceElevated),
-                        ) {
-                            TableCellBox(
-                                text = "#",
-                                widthDp = 44,
-                                isHeader = true,
-                                borderColor = colors.border,
-                                textColor = colors.textSecondary,
-                            )
-                            for (c in 0 until colCount) {
+                    MarkdownText(markdown = state.textContent.ifBlank { "(Không có dữ liệu)" })
+                    Spacer(Modifier.height(24.dp))
+                }
+            }
+            XlsxPreviewTab.CHARTS -> {
+                XlsxChartsGallery(
+                    charts = state.xlsxCharts,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                )
+            }
+            XlsxPreviewTab.TABLE -> {
+                val colCount = activeSheet.rows.maxOfOrNull { it.size } ?: 0
+                val horizScroll = rememberScrollState()
+                if (colCount == 0) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        Text("(Sheet trống)", style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surface)
+                            .border(1.dp, colors.border, RoundedCornerShape(12.dp)),
+                    ) {
+                        item(key = "header_${activeSheet.name}") {
+                            Row(
+                                modifier = Modifier
+                                    .horizontalScroll(horizScroll)
+                                    .background(colors.surfaceElevated),
+                            ) {
                                 TableCellBox(
-                                    text = KotlinOoxmlEngine.colIndexToLetters(c),
-                                    widthDp = 128,
+                                    text = "#",
+                                    widthDp = 44,
                                     isHeader = true,
                                     borderColor = colors.border,
-                                    textColor = colors.accentSecondary,
+                                    textColor = colors.textSecondary,
                                 )
+                                for (c in 0 until colCount) {
+                                    TableCellBox(
+                                        text = KotlinOoxmlEngine.colIndexToLetters(c),
+                                        widthDp = 128,
+                                        isHeader = true,
+                                        borderColor = colors.border,
+                                        textColor = colors.accentSecondary,
+                                    )
+                                }
                             }
                         }
-                    }
 
-                    itemsIndexed(activeSheet.rows) { rIdx, row ->
-                        val isFirstDataRow = rIdx == 0
-                        Row(
-                            modifier = Modifier
-                                .horizontalScroll(horizScroll)
-                                .background(
-                                    when {
-                                        isFirstDataRow -> colors.accentPrimary.copy(alpha = 0.12f)
-                                        rIdx % 2 == 0 -> colors.surfaceElevated.copy(alpha = 0.45f)
-                                        else -> Color.Transparent
-                                    },
-                                ),
-                        ) {
-                            TableCellBox(
-                                text = "${rIdx + 1}",
-                                widthDp = 44,
-                                isHeader = false,
-                                borderColor = colors.border.copy(alpha = 0.55f),
-                                textColor = colors.textSecondary,
-                            )
-                            for (c in 0 until colCount) {
-                                val cellVal = row.getOrElse(c) { "" }
-                                val cellRef = "${KotlinOoxmlEngine.colIndexToLetters(c)}${rIdx + 1}"
+                        itemsIndexed(activeSheet.rows) { rIdx, row ->
+                            val isFirstDataRow = rIdx == 0
+                            Row(
+                                modifier = Modifier
+                                    .horizontalScroll(horizScroll)
+                                    .background(
+                                        when {
+                                            isFirstDataRow -> colors.accentPrimary.copy(alpha = 0.12f)
+                                            rIdx % 2 == 0 -> colors.surfaceElevated.copy(alpha = 0.45f)
+                                            else -> Color.Transparent
+                                        },
+                                    ),
+                            ) {
                                 TableCellBox(
-                                    text = cellVal,
-                                    widthDp = 128,
-                                    isHeader = isFirstDataRow,
+                                    text = "${rIdx + 1}",
+                                    widthDp = 44,
+                                    isHeader = false,
                                     borderColor = colors.border.copy(alpha = 0.55f),
-                                    textColor = colors.textPrimary,
-                                    onClick = { selectedCell = cellRef to cellVal },
+                                    textColor = colors.textSecondary,
                                 )
+                                for (c in 0 until colCount) {
+                                    val cellVal = row.getOrElse(c) { "" }
+                                    val cellRef = "${KotlinOoxmlEngine.colIndexToLetters(c)}${rIdx + 1}"
+                                    TableCellBox(
+                                        text = cellVal,
+                                        widthDp = 128,
+                                        isHeader = isFirstDataRow,
+                                        borderColor = colors.border.copy(alpha = 0.55f),
+                                        textColor = colors.textPrimary,
+                                        onClick = { selectedCell = cellRef to cellVal },
+                                    )
+                                }
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+private val CHART_PALETTE = listOf(
+    Color(0xFF2563EB),
+    Color(0xFF10B981),
+    Color(0xFFF59E0B),
+    Color(0xFF8B5CF6),
+    Color(0xFFEC4899),
+    Color(0xFF06B6D4),
+    Color(0xFFF97316),
+    Color(0xFF6366F1),
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun XlsxChartsGallery(
+    charts: List<XlsxChartPreviewData>,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalNexoColors.current
+    val numFmt = remember { DecimalFormat("#,##0.##") }
+    LazyColumn(
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        modifier = modifier,
+    ) {
+        itemsIndexed(charts) { idx, chart ->
+            var selectedPoint by remember(idx, chart.title) { mutableIntStateOf(-1) }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(colors.surface)
+                    .border(1.dp, colors.border, RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = chart.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colors.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "${chart.sheetName} • ${chart.seriesName} • ${chart.chartType.uppercase()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.textSecondary,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+
+                when (chart.chartType.lowercase()) {
+                    "pie" -> PieChartCanvas(chart = chart)
+                    "line" -> LineChartCanvas(chart = chart)
+                    else -> BarChartCanvas(chart = chart)
+                }
+
+                Spacer(Modifier.height(12.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    chart.categories.forEachIndexed { pIdx, label ->
+                        val v = chart.values.getOrNull(pIdx) ?: 0.0
+                        val dotColor = CHART_PALETTE[pIdx % CHART_PALETTE.size]
+                        val isSel = selectedPoint == pIdx
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isSel) dotColor.copy(alpha = 0.16f) else colors.surfaceElevated)
+                                .border(1.dp, if (isSel) dotColor else colors.border.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                                .clickable { selectedPoint = if (isSel) -1 else pIdx }
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor),
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = "$label: ${numFmt.format(v)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.textPrimary,
+                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BarChartCanvas(chart: XlsxChartPreviewData) {
+    val colors = LocalNexoColors.current
+    val maxVal = (chart.values.maxOfOrNull { it } ?: 1.0).coerceAtLeast(1.0)
+    val minVal = (chart.values.minOfOrNull { it } ?: 0.0).coerceAtMost(0.0)
+    val span = (maxVal - minVal).coerceAtLeast(1.0)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(190.dp)
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+        ) {
+            val gridColor = colors.border.copy(alpha = 0.5f)
+            for (g in 0..3) {
+                val y = size.height * g / 3f
+                drawLine(
+                    color = gridColor,
+                    start = Offset(0f, y),
+                    end = Offset(size.width, y),
+                    strokeWidth = 1.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f)),
+                )
+            }
+            val n = chart.values.size.coerceAtLeast(1)
+            val slotW = size.width / n
+            val barW = (slotW * 0.56f).coerceIn(8.dp.toPx(), 42.dp.toPx())
+            val zeroY = ((maxVal / span) * size.height).toFloat().coerceIn(0f, size.height)
+
+            chart.values.forEachIndexed { idx, v ->
+                val x = idx * slotW + (slotW - barW) / 2f
+                val valY = (((maxVal - v) / span) * size.height).toFloat()
+                val topY = minOf(valY, zeroY)
+                val barH = kotlin.math.abs(zeroY - valY).coerceAtLeast(3.dp.toPx())
+                drawRoundRect(
+                    color = CHART_PALETTE[idx % CHART_PALETTE.size],
+                    topLeft = Offset(x, topY),
+                    size = Size(barW, barH),
+                    cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx()),
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(modifier = Modifier.fillMaxWidth()) {
+            chart.categories.forEach { cat ->
+                Text(
+                    text = cat,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LineChartCanvas(chart: XlsxChartPreviewData) {
+    val colors = LocalNexoColors.current
+    val maxVal = (chart.values.maxOfOrNull { it } ?: 1.0)
+    val minVal = (chart.values.minOfOrNull { it } ?: 0.0).coerceAtMost(0.0)
+    val span = (maxVal - minVal).coerceAtLeast(1.0)
+    val strokeColor = colors.accentPrimary
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(190.dp)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+        ) {
+            val gridColor = colors.border.copy(alpha = 0.5f)
+            for (g in 0..3) {
+                val y = size.height * g / 3f
+                drawLine(
+                    color = gridColor,
+                    start = Offset(0f, y),
+                    end = Offset(size.width, y),
+                    strokeWidth = 1.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f)),
+                )
+            }
+            val n = chart.values.size
+            if (n == 0) return@Canvas
+            val pts = chart.values.mapIndexed { idx, v ->
+                val x = if (n == 1) size.width / 2f else idx * (size.width / (n - 1).coerceAtLeast(1))
+                val y = (((maxVal - v) / span) * size.height).toFloat()
+                Offset(x, y)
+            }
+            if (pts.size >= 2) {
+                val linePath = Path().apply {
+                    moveTo(pts.first().x, pts.first().y)
+                    pts.drop(1).forEach { lineTo(it.x, it.y) }
+                }
+                val areaPath = Path().apply {
+                    addPath(linePath)
+                    lineTo(pts.last().x, size.height)
+                    lineTo(pts.first().x, size.height)
+                    close()
+                }
+                drawPath(
+                    path = areaPath,
+                    brush = Brush.verticalGradient(
+                        colors = listOf(strokeColor.copy(alpha = 0.28f), strokeColor.copy(alpha = 0.02f)),
+                    ),
+                )
+                drawPath(
+                    path = linePath,
+                    color = strokeColor,
+                    style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                )
+            }
+            pts.forEach { p ->
+                drawCircle(color = colors.surface, radius = 5.dp.toPx(), center = p)
+                drawCircle(color = strokeColor, radius = 3.5.dp.toPx(), center = p)
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(modifier = Modifier.fillMaxWidth()) {
+            chart.categories.forEach { cat ->
+                Text(
+                    text = cat,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PieChartCanvas(chart: XlsxChartPreviewData) {
+    val colors = LocalNexoColors.current
+    val positives = chart.values.map { kotlin.math.abs(it) }
+    val total = positives.sum().coerceAtLeast(1e-9)
+    val numFmt = remember { DecimalFormat("#,##0.#") }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.size(168.dp),
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize().padding(8.dp)) {
+                var startAngle = -90f
+                val strokeW = 34.dp.toPx()
+                val inset = strokeW / 2f
+                val arcSize = Size(size.width - strokeW, size.height - strokeW)
+                positives.forEachIndexed { idx, v ->
+                    val sweep = ((v / total) * 360.0).toFloat()
+                    if (sweep > 0.5f) {
+                        drawArc(
+                            color = CHART_PALETTE[idx % CHART_PALETTE.size],
+                            startAngle = startAngle,
+                            sweepAngle = (sweep - 2f).coerceAtLeast(1f),
+                            useCenter = false,
+                            topLeft = Offset(inset, inset),
+                            size = arcSize,
+                            style = Stroke(width = strokeW, cap = StrokeCap.Butt),
+                        )
+                    }
+                    startAngle += sweep
+                }
+            }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = numFmt.format(total),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "Tổng",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textSecondary,
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.weight(1f),
+        ) {
+            chart.categories.take(6).forEachIndexed { idx, cat ->
+                val v = positives.getOrNull(idx) ?: 0.0
+                val pct = ((v / total) * 100.0).roundToInt()
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(9.dp)
+                            .clip(CircleShape)
+                            .background(CHART_PALETTE[idx % CHART_PALETTE.size]),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "$cat ($pct%)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }

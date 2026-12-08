@@ -10,6 +10,7 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -35,8 +36,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -56,11 +57,14 @@ import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloseFullscreen
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lightbulb
@@ -68,6 +72,7 @@ import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.OpenInFull
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
@@ -89,6 +94,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -98,6 +104,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -125,6 +132,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.agent.AgentEngine
 import com.example.agent.StreamingTurnState
+import com.example.agent.TaskPlanPayload
 import com.example.data.ChatBackgroundPreset
 import com.example.data.db.ChatMessageEntity
 import com.example.data.db.ChatSessionEntity
@@ -135,14 +143,17 @@ import com.example.ui.components.LiveToolTimelineCard
 import com.example.ui.components.MarkdownText
 import com.example.ui.components.NexoLogoIcon
 import com.example.ui.components.OfficeCliToolCard
+import com.example.ui.components.TaskPlanCard
 import com.example.ui.components.ThinkingBlock
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.LocalChatTypography
 import com.example.ui.theme.LocalNexoColors
 import com.example.ui.theme.NexoDanger
 import com.example.ui.theme.NexoSuccess
+import com.example.ui.viewmodel.ChatScrollState
 import com.example.ui.viewmodel.QueuedPrompt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -188,9 +199,12 @@ fun ChatScreen(
     onOpenSettings: () -> Unit,
     onOpenFileByName: (String) -> Unit,
     onOpenDocumentsTab: () -> Unit,
+    onExportMessageDoc: (String, String) -> Unit = { _, _ -> },
     activeSkillsPluginsCount: Int = 0,
     onOpenSkillsPlugins: () -> Unit = {},
     onOpenScanPdf: () -> Unit = {},
+    onGetSavedScrollState: (String) -> ChatScrollState? = { null },
+    onSaveScrollState: (String, Int, Int, Boolean) -> Unit = { _, _, _, _ -> },
     onDrawerOpenChanged: (Boolean) -> Unit = {},
     onModelPillPositioned: (Rect) -> Unit = {},
     onWorkspaceChipPositioned: (Rect) -> Unit = {},
@@ -205,7 +219,16 @@ fun ChatScreen(
     var inputText by rememberSaveable { mutableStateOf("") }
     var showExpandedEditor by rememberSaveable { mutableStateOf(false) }
     var editingMessage by remember { mutableStateOf<ChatMessageEntity?>(null) }
-    val listState = rememberLazyListState()
+    val sessionKey = activeSession?.id ?: "__new__"
+    val listState = remember(sessionKey) {
+        val saved = onGetSavedScrollState(sessionKey)
+        if (saved != null && !saved.wasAtBottom) {
+            LazyListState(saved.index.coerceAtLeast(0), saved.offset.coerceAtLeast(0))
+        } else {
+            LazyListState((messages.size - 1).coerceAtLeast(0), 0)
+        }
+    }
+    var restoredForSession by remember(sessionKey) { mutableStateOf(false) }
     val json = remember { Json { ignoreUnknownKeys = true } }
 
     LaunchedEffect(pendingComposerText) {
@@ -240,14 +263,55 @@ fun ChatScreen(
     }
 
     // Track if user is near bottom — NEVER steal scroll if user swipes up to read thinking/chat
-    val isNearBottom by remember {
+    val isNearBottom by remember(listState) {
         derivedStateOf {
             val info = listState.layoutInfo
             val total = info.totalItemsCount
             if (total <= 1) true
-            else {
-                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-                lastVisible >= total - 2
+            else !listState.canScrollForward || (info.visibleItemsInfo.lastOrNull()?.index ?: 0) >= total - 1
+        }
+    }
+
+    // Restore saved scroll position (or snap to bottom on first open) across tab/settings switches
+    LaunchedEffect(sessionKey, messages.size, streamState.isRunning) {
+        if (!restoredForSession && (messages.isNotEmpty() || streamState.isRunning)) {
+            val saved = onGetSavedScrollState(sessionKey)
+            val lastIdx = (messages.size + if (streamState.isRunning) 1 else 0) - 1
+            if (saved != null && !saved.wasAtBottom) {
+                val safeIdx = saved.index.coerceIn(0, lastIdx.coerceAtLeast(0))
+                runCatching { listState.scrollToItem(safeIdx, saved.offset.coerceAtLeast(0)) }
+            } else if (lastIdx >= 0) {
+                runCatching { listState.scrollToItem(lastIdx) }
+            }
+            restoredForSession = true
+        }
+    }
+
+    // Continuously persist scroll offset so leaving & returning keeps exact position
+    LaunchedEffect(sessionKey, listState, restoredForSession) {
+        if (!restoredForSession) return@LaunchedEffect
+        snapshotFlow {
+            Triple(
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset,
+                isNearBottom,
+            )
+        }
+            .distinctUntilChanged()
+            .collect { (idx, off, atBottom) ->
+                onSaveScrollState(sessionKey, idx, off, atBottom)
+            }
+    }
+
+    DisposableEffect(sessionKey, listState) {
+        onDispose {
+            if (restoredForSession || listState.layoutInfo.totalItemsCount > 0) {
+                onSaveScrollState(
+                    sessionKey,
+                    listState.firstVisibleItemIndex,
+                    listState.firstVisibleItemScrollOffset,
+                    isNearBottom,
+                )
             }
         }
     }
@@ -258,6 +322,7 @@ fun ChatScreen(
         streamState.liveThinking.length,
         streamState.toolSteps.size,
     ) {
+        if (!restoredForSession) return@LaunchedEffect
         val targetIndex = (messages.size + if (streamState.isRunning) 1 else 0) - 1
         if (targetIndex >= 0 && isNearBottom) {
             runCatching { listState.scrollToItem(targetIndex) }
@@ -754,19 +819,31 @@ fun ChatScreen(
                         itemsIndexed(messages, key = { _, m -> m.id }) { idx, msg ->
                             when (msg.role) {
                                 "user" -> {
+                                    val isLongMessage = remember(msg.id, msg.content) {
+                                        msg.content.length > 260 || msg.content.count { it == '\n' } >= 5
+                                    }
+                                    var isUserExpanded by rememberSaveable(msg.id) { mutableStateOf(false) }
+                                    var hasTextOverflow by remember(msg.id) { mutableStateOf(false) }
+
                                     Column(
                                         horizontalAlignment = Alignment.End,
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        Box(
+                                        Column(
                                             modifier = Modifier
                                                 .widthIn(max = 310.dp)
+                                                .animateContentSize()
                                                 .clip(RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp))
                                                 .background(colors.accentBrush)
                                                 .padding(horizontal = 15.dp, vertical = 11.dp),
                                         ) {
                                             Text(
                                                 text = msg.content,
+                                                maxLines = if (isUserExpanded) Int.MAX_VALUE else 5,
+                                                overflow = TextOverflow.Ellipsis,
+                                                onTextLayout = { res ->
+                                                    if (!isUserExpanded) hasTextOverflow = res.hasVisualOverflow
+                                                },
                                                 style = MaterialTheme.typography.bodyLarge.copy(
                                                     fontFamily = chatTypo.fontFamily,
                                                     fontSize = (15.5f * chatTypo.fontScale).sp,
@@ -774,6 +851,33 @@ fun ChatScreen(
                                                 ),
                                                 color = Color.White,
                                             )
+                                            if (isLongMessage || hasTextOverflow || isUserExpanded) {
+                                                Spacer(Modifier.height(7.dp))
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    modifier = Modifier
+                                                        .align(Alignment.End)
+                                                        .clip(CircleShape)
+                                                        .background(Color.White.copy(alpha = 0.2f))
+                                                        .clickable { isUserExpanded = !isUserExpanded }
+                                                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                                                        .testTag("user_msg_toggle_${msg.id}"),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = if (isUserExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                                        contentDescription = if (isUserExpanded) strings.showLessLabel else strings.showMoreLabel,
+                                                        tint = Color.White,
+                                                        modifier = Modifier.size(14.dp),
+                                                    )
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text(
+                                                        text = if (isUserExpanded) strings.showLessLabel else strings.showMoreLabel,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = Color.White,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    )
+                                                }
+                                            }
                                         }
                                         if (!streamState.isRunning) {
                                             Row(
@@ -871,70 +975,95 @@ fun ChatScreen(
                                                 }
                                             }
                                         }
-                                        if (!streamState.isRunning && msg.content.isNotBlank() && toolCalls.isEmpty()) {
-                                            Row(
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
+                                        if (!streamState.isRunning && msg.content.isNotBlank()) {
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp),
                                             ) {
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    modifier = Modifier
-                                                        .clip(CircleShape)
-                                                        .clickable {
-                                                            clipboard.setText(AnnotatedString(msg.content))
-                                                            Toast.makeText(context, strings.copiedToast, Toast.LENGTH_SHORT).show()
-                                                        }
-                                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.ContentCopy,
-                                                        contentDescription = strings.copyLabel,
-                                                        tint = colors.textSecondary,
-                                                        modifier = Modifier.size(14.dp),
-                                                    )
-                                                    Spacer(Modifier.width(4.dp))
-                                                    Text(
-                                                        text = strings.copyLabel,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = colors.textSecondary,
-                                                    )
-                                                }
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    modifier = Modifier
-                                                        .clip(CircleShape)
-                                                        .clickable { onRegenerateMessage(msg) }
-                                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Rounded.Refresh,
-                                                        contentDescription = strings.regenerateLabel,
-                                                        tint = colors.accentSecondary,
-                                                        modifier = Modifier.size(14.dp),
-                                                    )
-                                                    Spacer(Modifier.width(4.dp))
-                                                    Text(
-                                                        text = strings.regenerateLabel,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = colors.accentSecondary,
-                                                    )
-                                                }
+                                                MessageQuickActionPill(
+                                                    icon = Icons.Rounded.ContentCopy,
+                                                    label = strings.copyPlainTextLabel,
+                                                    tint = colors.textSecondary,
+                                                    modifier = Modifier.testTag("msg_copy_plain_${msg.id}"),
+                                                    onClick = {
+                                                        clipboard.setText(AnnotatedString(stripMarkdownForPlainCopy(msg.content)))
+                                                        Toast.makeText(context, strings.copiedToast, Toast.LENGTH_SHORT).show()
+                                                    },
+                                                )
+                                                MessageQuickActionPill(
+                                                    icon = Icons.Rounded.Code,
+                                                    label = strings.copyMarkdownLabel,
+                                                    tint = colors.textSecondary,
+                                                    modifier = Modifier.testTag("msg_copy_md_${msg.id}"),
+                                                    onClick = {
+                                                        clipboard.setText(AnnotatedString(msg.content))
+                                                        Toast.makeText(context, strings.copiedToast, Toast.LENGTH_SHORT).show()
+                                                    },
+                                                )
+                                                MessageQuickActionPill(
+                                                    icon = Icons.Outlined.Description,
+                                                    label = strings.exportDocxLabel,
+                                                    tint = colors.accentSecondary,
+                                                    modifier = Modifier.testTag("msg_export_docx_${msg.id}"),
+                                                    onClick = { onExportMessageDoc(msg.content, "docx") },
+                                                )
+                                                MessageQuickActionPill(
+                                                    icon = Icons.Rounded.PictureAsPdf,
+                                                    label = strings.exportPdfLabel,
+                                                    tint = colors.accentSecondary,
+                                                    modifier = Modifier.testTag("msg_export_pdf_${msg.id}"),
+                                                    onClick = { onExportMessageDoc(msg.content, "pdf") },
+                                                )
+                                                MessageQuickActionPill(
+                                                    icon = Icons.Rounded.Refresh,
+                                                    label = strings.regenerateLabel,
+                                                    tint = colors.accentSecondary,
+                                                    modifier = Modifier.testTag("msg_regenerate_${msg.id}"),
+                                                    onClick = { onRegenerateMessage(msg) },
+                                                )
                                             }
                                         }
-                                        toolCalls.forEach { tc ->
-                                            val cmd = runCatching {
-                                                json.parseToJsonElement(tc.argumentsJson).jsonObject["command"]?.jsonPrimitive?.content
-                                            }.getOrNull() ?: tc.name
-                                            val matchedResult = messages.drop(idx + 1)
-                                                .firstOrNull { it.role == "tool" && it.toolCallId == tc.id }
-                                            val humanTitle = AgentEngine.describeToolAction(tc.name, cmd, strings.langCode)
-                                            OfficeCliToolCard(
-                                                command = cmd,
-                                                humanTitle = humanTitle,
-                                                output = matchedResult?.content,
-                                                isRunning = matchedResult == null && streamState.isRunning,
-                                                onOpenFileByName = onOpenFileByName,
-                                            )
+                                        val lastTaskPlanIndexInMsg = remember(toolCalls) {
+                                            toolCalls.indexOfLast { it.name == "task_plan" }
+                                        }
+                                        val hasLaterTaskPlanInTurn = remember(messages, idx) {
+                                            messages.drop(idx + 1)
+                                                .takeWhile { it.role != "user" }
+                                                .any { later ->
+                                                    !later.toolCallsJson.isNullOrBlank() &&
+                                                        later.toolCallsJson.contains("\"task_plan\"")
+                                                }
+                                        }
+                                        toolCalls.forEachIndexed { tcIndex, tc ->
+                                            if (tc.name == "task_plan") {
+                                                if (tcIndex == lastTaskPlanIndexInMsg && !hasLaterTaskPlanInTurn) {
+                                                    val parsedPlan = remember(tc.argumentsJson) {
+                                                        runCatching {
+                                                            json.decodeFromString<TaskPlanPayload>(tc.argumentsJson)
+                                                        }.getOrNull()
+                                                    }
+                                                    if (parsedPlan != null && parsedPlan.tasks.isNotEmpty()) {
+                                                        TaskPlanCard(
+                                                            goal = parsedPlan.goal,
+                                                            tasks = parsedPlan.tasks,
+                                                        )
+                                                    }
+                                                }
+                                            } else {
+                                                val cmd = runCatching {
+                                                    json.parseToJsonElement(tc.argumentsJson).jsonObject["command"]?.jsonPrimitive?.content
+                                                }.getOrNull() ?: tc.name
+                                                val matchedResult = messages.drop(idx + 1)
+                                                    .firstOrNull { it.role == "tool" && it.toolCallId == tc.id }
+                                                val humanTitle = AgentEngine.describeToolAction(tc.name, cmd, strings.langCode)
+                                                OfficeCliToolCard(
+                                                    command = cmd,
+                                                    humanTitle = humanTitle,
+                                                    output = matchedResult?.content,
+                                                    isRunning = matchedResult == null && streamState.isRunning,
+                                                    onOpenFileByName = onOpenFileByName,
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -951,9 +1080,9 @@ fun ChatScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     if (streamState.activeModelId.isNotBlank()) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
+                                        FlowRow(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
                                         ) {
                                             Text(
                                                 text = "${streamState.activeModelId.substringAfterLast("/")} • ${strings.respondingLabel}",
@@ -975,10 +1104,32 @@ fun ChatScreen(
                                                     )
                                                 }
                                             }
+                                            if (streamState.didCompactContext) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(CircleShape)
+                                                        .background(colors.accentPrimary.copy(alpha = 0.14f))
+                                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                                        .testTag("context_compacted_badge"),
+                                                ) {
+                                                    Text(
+                                                        text = strings.contextCompactedLabel,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = colors.accentSecondary,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                     if (streamState.liveThinking.isNotBlank()) {
                                         ThinkingBlock(thinkingText = streamState.liveThinking, isLive = true)
+                                    }
+                                    if (streamState.taskPlan.isNotEmpty()) {
+                                        TaskPlanCard(
+                                            goal = streamState.taskPlanGoal,
+                                            tasks = streamState.taskPlan,
+                                        )
                                     }
                                     if (streamState.toolSteps.isNotEmpty()) {
                                         LiveToolTimelineCard(
@@ -1849,3 +2000,76 @@ private fun ExpandedPromptEditorDialog(
         }
     }
 }
+
+@Composable
+private fun MessageQuickActionPill(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalNexoColors.current
+    Surface(
+        shape = RoundedCornerShape(99.dp),
+        color = colors.surfaceElevated.copy(alpha = 0.65f),
+        modifier = modifier
+            .heightIn(min = 38.dp)
+            .clip(RoundedCornerShape(99.dp))
+            .border(1.dp, colors.border.copy(alpha = 0.7f), RoundedCornerShape(99.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = tint,
+                modifier = Modifier.size(14.dp),
+            )
+            Spacer(Modifier.width(5.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = tint,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+private fun stripMarkdownForPlainCopy(markdown: String): String {
+    var out = markdown.replace("\r\n", "\n")
+    // Strip code fence delimiters while keeping code body
+    out = out.replace(Regex("(?m)^```[a-zA-Z0-9_-]*\\s*$"), "")
+    out = out.replace(Regex("`([^`]+)`"), "$1")
+    // Convert markdown links & images [label](url) -> label
+    out = out.replace(Regex("!\\[([^\\]]*)\\]\\([^)]+\\)"), "$1")
+    out = out.replace(Regex("\\[([^\\]]+)\\]\\([^)]+\\)"), "$1")
+    // Strip headings & blockquotes
+    out = out.replace(Regex("(?m)^[ \\t]{0,3}#{1,6}[ \\t]+"), "")
+    out = out.replace(Regex("(?m)^[ \\t]*>[ \\t]?"), "")
+    // Remove horizontal rules and table separator rows
+    out = out.replace(Regex("(?m)^\\s*[-*_]{3,}\\s*$"), "")
+    out = out.replace(Regex("(?m)^\\s*\\|?[\\s:-]+\\|[\\s|:-]*$"), "")
+    // Clean table pipes into readable spacing
+    out = out.lines().joinToString("\n") { line ->
+        val trimmed = line.trim()
+        if (trimmed.startsWith("|") && trimmed.endsWith("|") && trimmed.count { it == '|' } >= 2) {
+            trimmed.trim('|').split('|').joinToString("  |  ") { it.trim() }
+        } else {
+            line
+        }
+    }
+    // Strip bold/italic/strikethrough without mangling snake_case identifiers
+    out = out.replace(Regex("\\*\\*\\*(.+?)\\*\\*\\*"), "$1")
+    out = out.replace(Regex("\\*\\*(.+?)\\*\\*"), "$1")
+    out = out.replace(Regex("__(.+?)__"), "$1")
+    out = out.replace(Regex("~~(.+?)~~"), "$1")
+    out = out.replace(Regex("(?<!\\w)\\*([^\\n*]+?)\\*(?!\\w)"), "$1")
+    out = out.replace(Regex("(?<!\\w)_([^\\n_]+?)_(?!\\w)"), "$1")
+    return out.replace(Regex("\\n{3,}"), "\n\n").trim()
+}
+

@@ -28,12 +28,15 @@ import com.example.data.db.SkillEntity
 import com.example.data.db.WorkspaceEntity
 import com.example.llm.CatalogModel
 import com.example.llm.KiloCatalogService
+import com.example.office.DocxProEngine
 import com.example.office.KotlinOoxmlEngine
 import com.example.office.OfficeCliExecutor
 import com.example.office.PdfEngine
 import com.example.office.PptxProEngine
 import com.example.office.ScanFilterMode
 import com.example.office.SlidePreviewCard
+import com.example.office.XlsxChartPreviewData
+import com.example.office.XlsxProEngine
 import com.example.ui.i18n.appStringsFor
 import com.example.update.DownloadProgress
 import com.example.update.StableReleaseInfo
@@ -61,6 +64,12 @@ data class QueuedPrompt(
     val text: String,
 )
 
+data class ChatScrollState(
+    val index: Int = 0,
+    val offset: Int = 0,
+    val wasAtBottom: Boolean = true,
+)
+
 enum class MainTab {
     CHAT,       // LEFT pill tab (default focus on startup)
     DOCUMENTS,  // RIGHT pill tab
@@ -85,6 +94,7 @@ data class DocumentPreviewState(
     val imageBitmap: Bitmap? = null,
     val imageDimensions: Pair<Int, Int>? = null,
     val spreadsheetSheets: List<KotlinOoxmlEngine.SpreadsheetSheetPreview> = emptyList(),
+    val xlsxCharts: List<XlsxChartPreviewData> = emptyList(),
     val codeLanguage: String? = null,
     val isRawTextOrCode: Boolean = false,
     val isBinaryMetadataOnly: Boolean = false,
@@ -244,6 +254,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var activeTurnJob: Job? = null
     private var updateDownloadJob: Job? = null
     private var stoppedByUser = false
+    private val chatScrollStates = HashMap<String, ChatScrollState>()
+
+    fun getChatScrollState(sessionKey: String): ChatScrollState? = chatScrollStates[sessionKey]
+
+    fun saveChatScrollState(sessionKey: String, index: Int, offset: Int, wasAtBottom: Boolean) {
+        chatScrollStates[sessionKey] = ChatScrollState(index = index, offset = offset, wasAtBottom = wasAtBottom)
+    }
 
     init {
         viewModelScope.launch {
@@ -840,6 +857,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 modelId = curSettings.activeModelId,
             ).also { _activeSessionId.value = it.id }
 
+            saveChatScrollState(resolvedSession.id, index = 0, offset = 0, wasAtBottom = true)
             val docIds = chatRepo.decodeAttachedDocIds(resolvedSession.attachedDocIdsJson)
             val attached = workspaceRepo.getDocumentsByIds(docIds)
             var finishedNormally = false
@@ -1034,6 +1052,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val structured = runCatching {
                                 KotlinOoxmlEngine.readXlsxStructured(file, sheetSelector = sheetFilter, maxRows = 250)
                             }.getOrDefault(emptyList())
+                            val charts = runCatching {
+                                XlsxProEngine.parseChartsForPreview(file)
+                            }.getOrDefault(emptyList())
                             val cliRes = if (!sheetFilter.isNullOrBlank()) {
                                 cliExecutor.execute("office xlsx read \"${doc.fileName}\" --sheet \"${sheetFilter}\"", wsDir)
                             } else {
@@ -1045,6 +1066,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 isLoading = false,
                                 textContent = txt,
                                 spreadsheetSheets = structured,
+                                xlsxCharts = charts,
                                 sheetFilter = sheetFilter,
                             )
                         }
@@ -1175,6 +1197,68 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val synced = documents.value.firstOrNull { it.fileName.equals(fileName, ignoreCase = true) }
                 if (synced != null) openDocumentPreview(synced, initialPage = initialPage, sheetFilter = sheetName)
                 else _statusToast.value = fileName
+            }
+        }
+    }
+
+    fun exportAssistantMessageToDoc(
+        markdownContent: String,
+        format: String,
+        openPreviewAfter: Boolean = true,
+    ) {
+        val cleanContent = markdownContent.trim()
+        if (cleanContent.isBlank()) return
+        viewModelScope.launch {
+            val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+            val strings = appStringsFor(settings.value.appLanguage)
+            val ext = if (format.equals("pdf", true)) "pdf" else "docx"
+            val rawHeading = cleanContent.lines()
+                .firstOrNull { it.trim().isNotEmpty() }
+                .orEmpty()
+                .replace(Regex("""^[#>*\s]+"""), "")
+                .replace(Regex("""[^\p{L}\p{N}_-]+"""), "_")
+                .trim('_')
+                .take(28)
+                .ifBlank { "NexoAI_Note" }
+            val stamp = java.text.SimpleDateFormat("HHmmss", java.util.Locale.US).format(java.util.Date())
+            val fileName = "${rawHeading}_$stamp.$ext"
+            val wsDir = workspaceRepo.workspaceDir(ws.id)
+            val outFile = File(wsDir, fileName)
+
+            val createdDoc = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (ext == "pdf") {
+                        PdfEngine.createFromText(
+                            context = app,
+                            outFile = outFile,
+                            markdownOrText = cleanContent,
+                            title = rawHeading.replace('_', ' '),
+                        )
+                    } else {
+                        DocxProEngine.createProDocx(
+                            markdown = cleanContent,
+                            outFile = outFile,
+                            presetId = "report",
+                            workspaceDir = wsDir,
+                        )
+                    }
+                    workspaceRepo.syncWorkspaceFiles(ws.id, markNewAsAi = true)
+                    val doc = workspaceRepo.syncAndListDocuments(ws.id)
+                        .firstOrNull { it.fileName.equals(fileName, ignoreCase = true) }
+                    if (doc != null) {
+                        runCatching { ragRepo.ensureIndexed(doc) }
+                    }
+                    doc
+                }.getOrNull()
+            }
+
+            if (createdDoc != null) {
+                _statusToast.value = strings.exportedFileToast(createdDoc.fileName)
+                if (openPreviewAfter) {
+                    openDocumentPreview(createdDoc)
+                }
+            } else {
+                _statusToast.value = "Export failed"
             }
         }
     }

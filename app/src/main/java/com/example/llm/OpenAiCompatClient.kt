@@ -433,18 +433,22 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
                                         put("name", "web_fetch")
                                         put(
                                             "description",
-                                            "Fetch and extract readable article/page text and Markdown from a public HTTP/HTTPS web URL so it can be summarized or saved to workspace files.",
+                                            "Fetch readable text/Markdown from a webpage OR download an image/PDF/DOCX/XLSX file directly into the active workspace.",
                                         )
                                         putJsonObject("parameters") {
                                             put("type", "OBJECT")
                                             putJsonObject("properties") {
                                                 putJsonObject("url") {
                                                     put("type", "STRING")
-                                                    put("description", "Full HTTP or HTTPS URL to fetch")
+                                                    put("description", "Full HTTP or HTTPS URL to fetch or download")
                                                 }
                                                 putJsonObject("max_chars") {
                                                     put("type", "INTEGER")
-                                                    put("description", "Optional maximum character count to extract (default 18000)")
+                                                    put("description", "Optional maximum character count to extract for text pages (default 18000)")
+                                                }
+                                                putJsonObject("save_as") {
+                                                    put("type", "STRING")
+                                                    put("description", "Optional filename inside workspace to save downloaded image/PDF/document or Markdown text (e.g. 'chart.png' or 'spec.pdf')")
                                                 }
                                             }
                                             putJsonArray("required") { add(JsonPrimitive("url")) }
@@ -475,6 +479,45 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
                                                 }
                                             }
                                             putJsonArray("required") { add(JsonPrimitive("plugin_id")) }
+                                        }
+                                    },
+                                )
+                                add(
+                                    buildJsonObject {
+                                        put("name", "task_plan")
+                                        put(
+                                            "description",
+                                            "Create or update a visible multi-step execution checklist when handling long prompts, complex multi-sheet spreadsheets, multi-document workflows, or deep analysis.",
+                                        )
+                                        putJsonObject("parameters") {
+                                            put("type", "OBJECT")
+                                            putJsonObject("properties") {
+                                                putJsonObject("goal") {
+                                                    put("type", "STRING")
+                                                    put("description", "Short overall objective shown at top of the task card")
+                                                }
+                                                putJsonObject("tasks") {
+                                                    put("type", "ARRAY")
+                                                    put("description", "Ordered list of concise task items")
+                                                    putJsonObject("items") {
+                                                        put("type", "OBJECT")
+                                                        putJsonObject("properties") {
+                                                            putJsonObject("id") { put("type", "STRING") }
+                                                            putJsonObject("title") { put("type", "STRING") }
+                                                            putJsonObject("status") {
+                                                                put("type", "STRING")
+                                                                put("description", "pending | in_progress | done")
+                                                            }
+                                                        }
+                                                        putJsonArray("required") {
+                                                            add(JsonPrimitive("id"))
+                                                            add(JsonPrimitive("title"))
+                                                            add(JsonPrimitive("status"))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            putJsonArray("required") { add(JsonPrimitive("tasks")) }
                                         }
                                     },
                                 )
@@ -622,12 +665,25 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
                 put("include_usage", true)
             }
         }
+        val isClaudeModel = modelId.contains("claude", ignoreCase = true)
         putJsonArray("messages") {
             for (msg in messages) {
                 add(
                     buildJsonObject {
                         put("role", msg.role)
-                        if (msg.role == "user" && msg.imageAttachments.isNotEmpty()) {
+                        if (msg.role == "system" && includeCacheExtras && isClaudeModel) {
+                            putJsonArray("content") {
+                                add(
+                                    buildJsonObject {
+                                        put("type", "text")
+                                        put("text", msg.content)
+                                        putJsonObject("cache_control") {
+                                            put("type", "ephemeral")
+                                        }
+                                    },
+                                )
+                            }
+                        } else if (msg.role == "user" && msg.imageAttachments.isNotEmpty()) {
                             putJsonArray("content") {
                                 add(
                                     buildJsonObject {
@@ -745,18 +801,22 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
                             put("name", "web_fetch")
                             put(
                                 "description",
-                                "Fetch and extract clean text/Markdown content from a public HTTP or HTTPS web URL for summarization or exporting into workspace documents.",
+                                "Fetch readable text/Markdown from a public HTTP/HTTPS URL OR download binary image/PDF/Office files directly into the workspace.",
                             )
                             putJsonObject("parameters") {
                                 put("type", "object")
                                 putJsonObject("properties") {
                                     putJsonObject("url") {
                                         put("type", "string")
-                                        put("description", "Public http:// or https:// web URL")
+                                        put("description", "Public http:// or https:// URL")
                                     }
                                     putJsonObject("max_chars") {
                                         put("type", "integer")
-                                        put("description", "Optional character limit (default 18000)")
+                                        put("description", "Optional character limit for text pages (default 18000)")
+                                    }
+                                    putJsonObject("save_as") {
+                                        put("type", "string")
+                                        put("description", "Optional workspace filename to save downloaded image/PDF/document or extracted text")
                                     }
                                 }
                                 putJsonArray("required") { add(JsonPrimitive("url")) }
@@ -790,6 +850,48 @@ class OpenAiCompatClient(private val httpClient: OkHttpClient) {
                                     }
                                 }
                                 putJsonArray("required") { add(JsonPrimitive("plugin_id")) }
+                            }
+                        }
+                    },
+                )
+                add(
+                    buildJsonObject {
+                        put("type", "function")
+                        putJsonObject("function") {
+                            put("name", "task_plan")
+                            put(
+                                "description",
+                                "Create or update a visible multi-step execution checklist when handling complex prompts, multi-sheet workbooks, research reports, or batch edits.",
+                            )
+                            putJsonObject("parameters") {
+                                put("type", "object")
+                                putJsonObject("properties") {
+                                    putJsonObject("goal") {
+                                        put("type", "string")
+                                        put("description", "Concise goal title for the checklist card")
+                                    }
+                                    putJsonObject("tasks") {
+                                        put("type", "array")
+                                        put("description", "Ordered task steps with id, title, status (pending|in_progress|done)")
+                                        putJsonObject("items") {
+                                            put("type", "object")
+                                            putJsonObject("properties") {
+                                                putJsonObject("id") { put("type", "string") }
+                                                putJsonObject("title") { put("type", "string") }
+                                                putJsonObject("status") {
+                                                    put("type", "string")
+                                                    put("description", "pending | in_progress | done")
+                                                }
+                                            }
+                                            putJsonArray("required") {
+                                                add(JsonPrimitive("id"))
+                                                add(JsonPrimitive("title"))
+                                                add(JsonPrimitive("status"))
+                                            }
+                                        }
+                                    }
+                                }
+                                putJsonArray("required") { add(JsonPrimitive("tasks")) }
                             }
                         }
                     },

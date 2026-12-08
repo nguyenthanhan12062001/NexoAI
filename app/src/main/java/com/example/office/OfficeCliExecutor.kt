@@ -2,6 +2,9 @@ package com.example.office
 
 import android.content.Context
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
@@ -40,6 +43,7 @@ class OfficeCliExecutor(private val context: Context) {
                 "markdown", "md" -> cmdMarkdown(workspaceDir, args.drop(1))
                 "html" -> cmdHtml(workspaceDir, args.drop(1))
                 "ir" -> cmdIr(workspaceDir, args.drop(1))
+                "ocr" -> cmdOcr(workspaceDir, args.drop(1))
                 "search", "grep" -> cmdSearch(workspaceDir, args.drop(1))
                 "replace" -> cmdReplace(workspaceDir, args.drop(1))
                 "compare", "diff" -> cmdCompare(workspaceDir, args.drop(1))
@@ -48,6 +52,7 @@ class OfficeCliExecutor(private val context: Context) {
                 "docx" -> cmdDocx(workspaceDir, args.drop(1))
                 "pptx" -> cmdPptx(workspaceDir, args.drop(1))
                 "pdf" -> cmdPdf(workspaceDir, args.drop(1))
+                "batch" -> cmdBatch(workspaceDir, args.drop(1))
                 else -> CliResult(1, "", "Unknown subcommand '$cmd'. Run 'office help'.")
             }
         } catch (t: Throwable) {
@@ -124,7 +129,14 @@ class OfficeCliExecutor(private val context: Context) {
         val md = when (ext) {
             "pdf" -> PdfEngine.readPages(context, file)
             "txt", "md", "csv", "json", "xml", "log", "html", "htm", "bas", "yml", "yaml" -> file.readText()
-            "png", "jpg", "jpeg", "webp", "bmp", "gif" -> "[Image file: ${file.name}, ${formatBytes(file.length())}]"
+            "png", "jpg", "jpeg", "webp", "bmp", "gif" -> {
+                val ocr = runCatching { MlKitOcrEngine.ocrImageFile(file) }.getOrDefault("")
+                if (ocr.isNotBlank()) {
+                    "[Image file: ${file.name}, ${formatBytes(file.length())}]\n[OCR trên thiết bị]\n$ocr"
+                } else {
+                    "[Image file: ${file.name}, ${formatBytes(file.length())}]"
+                }
+            }
             else -> {
                 NativeOxideBridge.toMarkdown(file.absolutePath).getOrElse {
                     when (ext) {
@@ -137,6 +149,26 @@ class OfficeCliExecutor(private val context: Context) {
             }
         }
         return CliResult(0, clipOutput(md, maxChars))
+    }
+
+    private fun cmdOcr(workspaceDir: File, args: List<String>): CliResult {
+        val path = args.firstOrNull() ?: return CliResult(1, "", "Usage: office ocr <image_or_pdf> [--from 1] [--to 10]")
+        val file = requireExistingFile(workspaceDir, path)
+        val ext = file.extension.lowercase()
+        val out = when (ext) {
+            "pdf" -> {
+                val from = flagInt(args, "--from") ?: 1
+                val to = flagInt(args, "--to")
+                PdfEngine.ocrPages(file, from, to)
+            }
+            "png", "jpg", "jpeg", "webp", "bmp" -> {
+                val txt = MlKitOcrEngine.ocrImageFile(file)
+                if (txt.isBlank()) "(Không nhận diện được chữ trong ảnh ${file.name})"
+                else "=== OCR: ${file.name} ===\n$txt"
+            }
+            else -> return CliResult(1, "", "OCR only supports PDF and image files (png, jpg, jpeg, webp, bmp).")
+        }
+        return CliResult(0, clipOutput(out, 35_000))
     }
 
     private fun cmdHtml(workspaceDir: File, args: List<String>): CliResult {
@@ -257,10 +289,14 @@ class OfficeCliExecutor(private val context: Context) {
             "create" -> {
                 val outName = args.getOrNull(1) ?: return CliResult(1, "", "Usage: office xlsx create <out.xlsx> --csv \"A,B\\n1,2\" [--sheet Sheet1]")
                 val outFile = resolveSafe(workspaceDir, outName)
+                val rowsJson = flagString(args, "--rows")
                 val csv = flagString(args, "--csv") ?: flagString(args, "--md")
-                    ?: return CliResult(1, "", "Missing --csv or --md content")
-                val sheetName = flagString(args, "--sheet") ?: "Sheet1"
-                val rows = parseRowsFromInput(csv)
+                val rows = when {
+                    !rowsJson.isNullOrBlank() -> parseJsonRowsInput(rowsJson, flagString(args, "--headers"))
+                    !csv.isNullOrBlank() -> parseRowsFromInput(csv)
+                    else -> return CliResult(1, "", "Missing --csv, --md, or --rows content")
+                }
+                val sheetName = flagString(args, "--sheet") ?: flagString(args, "--name") ?: "Sheet1"
                 val audit = XlsxProEngine.createStyledSingleSheet(rows, outFile, sheetName)
                 val issueNote = if (audit.issues.isEmpty()) "Formulas OK (${audit.totalFormulas})." else "Formula issues: ${audit.issues.joinToString("; ")}"
                 CliResult(0, "Created styled spreadsheet ${outFile.name} (${rows.size} rows). $issueNote", touchedFiles = listOf(outFile))
@@ -269,41 +305,67 @@ class OfficeCliExecutor(private val context: Context) {
                 val outName = args.getOrNull(1) ?: return CliResult(1, "", "Usage: office xlsx create-book <out.xlsx> --spec '<json>'")
                 val outFile = resolveSafe(workspaceDir, outName)
                 val specJson = flagString(args, "--spec")
-                    ?: return CliResult(1, "", "Missing --spec JSON")
+                    ?: flagString(args, "--spec-file")?.let { requireExistingFile(workspaceDir, it).readText() }
+                    ?: return CliResult(1, "", "Missing --spec JSON or --spec-file")
                 val audit = XlsxProEngine.createWorkbookFromJsonSpec(specJson, outFile)
                 val issueMsg = if (audit.issues.isEmpty()) "All ${audit.totalFormulas} formula(s) audited & cached cleanly." else "Formula issues: ${audit.issues.joinToString("; ")}"
                 CliResult(0, "Created multi-sheet workbook ${outFile.name} (${formatBytes(outFile.length())}). $issueMsg", touchedFiles = listOf(outFile))
             }
             "add-sheet" -> {
-                if (args.size < 3) return CliResult(1, "", "Usage: office xlsx add-sheet <file.xlsx> <sheetName> --csv \"Col1,Col2\\nA,1\"")
-                val file = requireExistingFile(workspaceDir, args[1])
-                val sheetName = args[2]
+                val fileArg = args.getOrNull(1)
+                    ?: return CliResult(1, "", "Usage: office xlsx add-sheet <file.xlsx> <sheetName> --csv \"Col1,Col2\\nA,1\"")
+                val file = requireExistingFile(workspaceDir, fileArg)
+                val sheetName = flagString(args, "--name")
+                    ?: args.getOrNull(2)?.takeIf { !it.startsWith("--") }
+                    ?: return CliResult(1, "", "Missing sheet name (positional or --name)")
+                val rowsJson = flagString(args, "--rows")
                 val csv = flagString(args, "--csv") ?: flagString(args, "--md")
-                    ?: return CliResult(1, "", "Missing --csv or --md")
-                val rows = parseRowsFromInput(csv)
+                val headersRaw = flagString(args, "--headers")
+                val rows = when {
+                    !rowsJson.isNullOrBlank() -> parseJsonRowsInput(rowsJson, headersRaw)
+                    !csv.isNullOrBlank() -> parseRowsFromInput(csv)
+                    !headersRaw.isNullOrBlank() -> listOf(parseHeadersFlag(headersRaw))
+                    else -> listOf(emptyList())
+                }
                 XlsxProEngine.addSheet(file, sheetName, rows)
                 XlsxFormulaEngine.auditWorkbook(file, recalculate = true)
                 CliResult(0, "Added sheet '$sheetName' (${rows.size} rows) to ${file.name}.", touchedFiles = listOf(file))
             }
             "set-range" -> {
-                if (args.size < 4) return CliResult(1, "", "Usage: office xlsx set-range <file.xlsx> <sheet> <startCell> --csv \"A,B\\n1,2\"")
-                val file = requireExistingFile(workspaceDir, args[1])
-                val sheet = args[2]
-                val startCell = args[3]
+                val fileArg = args.getOrNull(1)
+                    ?: return CliResult(1, "", "Usage: office xlsx set-range <file.xlsx> <sheet> <startCell> --csv|--rows ...")
+                val file = requireExistingFile(workspaceDir, fileArg)
+                val sheetFlag = flagString(args, "--sheet")
+                val startFlag = flagString(args, "--start")
+                val positional = positionalArgsAfterCommand(args.drop(2))
+                val sheet = sheetFlag ?: positional.getOrNull(0)
+                    ?: return CliResult(1, "", "Missing sheet name (positional or --sheet)")
+                val startCell = startFlag ?: positional.getOrNull(if (sheetFlag == null) 1 else 0) ?: "A1"
+                val rowsJson = flagString(args, "--rows")
                 val csv = flagString(args, "--csv") ?: flagString(args, "--md")
-                    ?: return CliResult(1, "", "Missing --csv or --md")
-                val rows = parseRowsFromInput(csv)
+                val rows = when {
+                    !rowsJson.isNullOrBlank() -> parseJsonRowsInput(rowsJson)
+                    !csv.isNullOrBlank() -> parseRowsFromInput(csv)
+                    else -> return CliResult(1, "", "Missing --rows JSON or --csv/--md content")
+                }
                 val cells = XlsxProEngine.setRange(file, sheet, startCell, rows)
                 val audit = XlsxFormulaEngine.auditWorkbook(file, recalculate = true)
                 CliResult(0, "Updated $cells cell(s) in ${file.name} ($sheet!$startCell). Audited ${audit.totalFormulas} formulas.", touchedFiles = listOf(file))
             }
             "append-rows" -> {
-                if (args.size < 3) return CliResult(1, "", "Usage: office xlsx append-rows <file.xlsx> <sheet> --csv \"A,1\\nB,2\"")
-                val file = requireExistingFile(workspaceDir, args[1])
-                val sheet = args[2]
+                val fileArg = args.getOrNull(1)
+                    ?: return CliResult(1, "", "Usage: office xlsx append-rows <file.xlsx> <sheet> --csv|--rows ...")
+                val file = requireExistingFile(workspaceDir, fileArg)
+                val sheet = flagString(args, "--sheet")
+                    ?: args.getOrNull(2)?.takeIf { !it.startsWith("--") }
+                    ?: return CliResult(1, "", "Missing sheet name (positional or --sheet)")
+                val rowsJson = flagString(args, "--rows")
                 val csv = flagString(args, "--csv") ?: flagString(args, "--md")
-                    ?: return CliResult(1, "", "Missing --csv or --md")
-                val rows = parseRowsFromInput(csv)
+                val rows = when {
+                    !rowsJson.isNullOrBlank() -> parseJsonRowsInput(rowsJson)
+                    !csv.isNullOrBlank() -> parseRowsFromInput(csv)
+                    else -> return CliResult(1, "", "Missing --rows JSON or --csv/--md content")
+                }
                 val cells = XlsxProEngine.appendRows(file, sheet, rows)
                 val audit = XlsxFormulaEngine.auditWorkbook(file, recalculate = true)
                 CliResult(0, "Appended ${rows.size} row(s) ($cells cells) to $sheet in ${file.name}. Audited ${audit.totalFormulas} formulas.", touchedFiles = listOf(file))
@@ -336,7 +398,7 @@ class OfficeCliExecutor(private val context: Context) {
 
     private fun cmdDocx(workspaceDir: File, args: List<String>): CliResult {
         val sub = args.firstOrNull()?.lowercase()
-            ?: return CliResult(1, "", "Usage: office docx <create|append|format-a4|mail-merge> ...")
+            ?: return CliResult(1, "", "Usage: office docx <create|append|add-image|format-a4|mail-merge> ...")
         return when (sub) {
             "create" -> {
                 val outName = args.getOrNull(1) ?: return CliResult(1, "", "Usage: office docx create <out.docx> --md \"# Title...\" [--preset official|contract|report|modern]")
@@ -357,6 +419,7 @@ class OfficeCliExecutor(private val context: Context) {
                     headerText = header,
                     footerText = footer,
                     showPageNumbers = showPageNums,
+                    workspaceDir = workspaceDir,
                 )
                 CliResult(0, "Created DOCX ${outFile.name} (preset=$preset, ${formatBytes(outFile.length())}).", touchedFiles = listOf(outFile))
             }
@@ -366,6 +429,20 @@ class OfficeCliExecutor(private val context: Context) {
                 val heading = flagInt(args, "--heading") ?: 0
                 KotlinOoxmlEngine.appendDocxParagraph(file, text.replace("\\n", "\n"), heading)
                 CliResult(0, "Appended paragraph to ${file.name}.", touchedFiles = listOf(file))
+            }
+            "add-image", "insert-image" -> {
+                val docArg = args.getOrNull(1)
+                val imgArg = flagString(args, "--image") ?: args.getOrNull(2)?.takeIf { !it.startsWith("--") }
+                if (docArg == null || imgArg == null) {
+                    return CliResult(1, "", "Usage: office docx add-image <file.docx> <image.png> [--width-cm 13] [--caption \"...\"] [--align center|left|right]")
+                }
+                val docFile = requireExistingFile(workspaceDir, docArg)
+                val imgFile = requireExistingFile(workspaceDir, imgArg)
+                val widthCm = flagFloat(args, "--width-cm") ?: 13f
+                val caption = flagString(args, "--caption")
+                val align = flagString(args, "--align") ?: "center"
+                DocxProEngine.addImageToDocx(docFile, imgFile, widthCm = widthCm, caption = caption, align = align)
+                CliResult(0, "Inserted image ${imgFile.name} into ${docFile.name}.", touchedFiles = listOf(docFile))
             }
             "format-a4" -> {
                 val file = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office docx format-a4 <file.docx> [--landscape] [--margins standard|narrow|wide|official] [--font-size 11]"))
@@ -397,7 +474,7 @@ class OfficeCliExecutor(private val context: Context) {
 
     private fun cmdPptx(workspaceDir: File, args: List<String>): CliResult {
         val sub = args.firstOrNull()?.lowercase()
-            ?: return CliResult(1, "", "Usage: office pptx <slides|create> ...")
+            ?: return CliResult(1, "", "Usage: office pptx <slides|create|add-image> ...")
         return when (sub) {
             "slides", "read" -> {
                 val file = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pptx slides <file>"))
@@ -410,8 +487,23 @@ class OfficeCliExecutor(private val context: Context) {
                     ?: return CliResult(1, "", "Missing --md content")).replace("\\n", "\n")
                 val theme = flagString(args, "--theme") ?: "navy"
                 val footer = flagString(args, "--footer") ?: "NexoAI"
-                val slideCount = PptxProEngine.createProPptx(md, outFile, themeId = theme, footerLabel = footer)
+                val slideCount = PptxProEngine.createProPptx(md, outFile, themeId = theme, footerLabel = footer, workspaceDir = workspaceDir)
                 CliResult(0, "Created 16:9 PPTX ${outFile.name} ($slideCount slides, theme=$theme, ${formatBytes(outFile.length())}).", touchedFiles = listOf(outFile))
+            }
+            "add-image", "insert-image" -> {
+                val deckArg = args.getOrNull(1)
+                val slideNum = flagInt(args, "--slide") ?: args.getOrNull(2)?.toIntOrNull()
+                val imgArg = flagString(args, "--image") ?: args.getOrNull(if (flagInt(args, "--slide") != null) 2 else 3)?.takeIf { !it.startsWith("--") }
+                if (deckArg == null || slideNum == null || imgArg == null) {
+                    return CliResult(1, "", "Usage: office pptx add-image <deck.pptx> <slideNum> <image.png> [--x-cm 17.5] [--y-cm 4.2] [--width-cm 11.5]")
+                }
+                val deckFile = requireExistingFile(workspaceDir, deckArg)
+                val imgFile = requireExistingFile(workspaceDir, imgArg)
+                val xCm = flagFloat(args, "--x-cm") ?: 17.5f
+                val yCm = flagFloat(args, "--y-cm") ?: 4.2f
+                val widthCm = flagFloat(args, "--width-cm") ?: 11.5f
+                PptxProEngine.addImageToPptx(deckFile, slideNum, imgFile, xCm = xCm, yCm = yCm, widthCm = widthCm)
+                CliResult(0, "Inserted image ${imgFile.name} on slide $slideNum of ${deckFile.name}.", touchedFiles = listOf(deckFile))
             }
             else -> CliResult(1, "", "Unknown pptx subcommand: $sub")
         }
@@ -419,7 +511,7 @@ class OfficeCliExecutor(private val context: Context) {
 
     private fun cmdPdf(workspaceDir: File, args: List<String>): CliResult {
         val sub = args.firstOrNull()?.lowercase()
-            ?: return CliResult(1, "", "Usage: office pdf <info|read|search|extract-blocks|translate-overlay|create|from-images|merge|split|format-a4> ...")
+            ?: return CliResult(1, "", "Usage: office pdf <info|read|search|extract-blocks|translate-overlay|create|from-images|merge|split|format-a4|watermark|stamp-image|render-pages> ...")
         return when (sub) {
             "info" -> {
                 val file = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf info <file>"))
@@ -430,6 +522,12 @@ class OfficeCliExecutor(private val context: Context) {
                 val from = flagInt(args, "--from") ?: 1
                 val to = flagInt(args, "--to")
                 CliResult(0, clipOutput(PdfEngine.readPages(context, file, from, to), 35_000))
+            }
+            "ocr" -> {
+                val file = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf ocr <file.pdf> [--from 1] [--to 10]"))
+                val from = flagInt(args, "--from") ?: 1
+                val to = flagInt(args, "--to")
+                CliResult(0, clipOutput(PdfEngine.ocrPages(file, from, to), 35_000))
             }
             "search" -> {
                 if (args.size < 3) return CliResult(1, "", "Usage: office pdf search <file> <query>")
@@ -523,7 +621,126 @@ class OfficeCliExecutor(private val context: Context) {
                 val pages = PdfEngine.formatPdfA4(context, file, landscape = landscape, marginPt = marginPt)
                 CliResult(0, "Scaled $pages PDF page(s) in ${file.name} in-place onto A4 (${if (landscape) "landscape" else "portrait"}).", touchedFiles = listOf(file))
             }
+            "watermark" -> {
+                val srcFile = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf watermark <src.pdf> [<out.pdf>] --text \"BẢN NHÁP\" [--opacity 0.22] [--angle 45] [--color #DC2626]"))
+                val outCandidate = args.getOrNull(2)?.takeIf { !it.startsWith("--") }
+                val outFile = if (outCandidate != null) resolveSafe(workspaceDir, outCandidate) else srcFile
+                val wmText = flagString(args, "--text") ?: return CliResult(1, "", "Missing --text for watermark")
+                val opacity = flagFloat(args, "--opacity") ?: 0.22f
+                val angle = flagFloat(args, "--angle") ?: 45f
+                val color = flagString(args, "--color") ?: "#DC2626"
+                val size = flagFloat(args, "--size") ?: 52f
+                val pages = PdfEngine.addWatermark(context, srcFile, outFile, wmText, opacity, angle, color, size)
+                CliResult(0, "Added watermark '$wmText' across $pages page(s) -> ${outFile.name}.", touchedFiles = listOf(outFile))
+            }
+            "stamp-image", "sign" -> {
+                val srcFile = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf stamp-image <src.pdf> [<out.pdf>] --image <sig.png> [--pages last|all|first|1,2] [--x 400] [--y 52] [--width 110]"))
+                val outCandidate = args.getOrNull(2)?.takeIf { !it.startsWith("--") }
+                val outFile = if (outCandidate != null) resolveSafe(workspaceDir, outCandidate) else srcFile
+                val imgPath = flagString(args, "--image") ?: return CliResult(1, "", "Missing --image path")
+                val imgFile = requireExistingFile(workspaceDir, imgPath)
+                val pagesSpec = flagString(args, "--pages") ?: "last"
+                val xPt = flagFloat(args, "--x")
+                val yPt = flagFloat(args, "--y")
+                val widthPt = flagFloat(args, "--width") ?: 110f
+                val count = PdfEngine.stampImage(context, srcFile, outFile, imgFile, pagesSpec, xPt, yPt, widthPt)
+                CliResult(0, "Stamped ${imgFile.name} onto $count page(s) -> ${outFile.name}.", touchedFiles = listOf(outFile))
+            }
+            "render-pages" -> {
+                val srcFile = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf render-pages <src.pdf> [--from 1] [--to 5] [--prefix page] [--width-px 1440]"))
+                val from = flagInt(args, "--from") ?: 1
+                val to = flagInt(args, "--to")
+                val prefix = flagString(args, "--prefix") ?: srcFile.nameWithoutExtension
+                val widthPx = (flagInt(args, "--width-px") ?: 1440).coerceIn(480, 2400)
+                val rendered = PdfEngine.renderPagesToFiles(srcFile, workspaceDir, from, to, prefix, widthPx)
+                CliResult(0, "Rendered ${rendered.size} PDF page(s) to PNG: ${rendered.joinToString { it.name }}", touchedFiles = rendered)
+            }
             else -> CliResult(1, "", "Unknown pdf subcommand: $sub")
+        }
+    }
+
+    private fun cmdBatch(workspaceDir: File, args: List<String>): CliResult {
+        val action = args.firstOrNull()?.lowercase()
+            ?: return CliResult(1, "", "Usage: office batch <format-a4|info|audit|watermark|merge-pdf> [--ext docx|xlsx|pdf|all] [--files \"a,b\"] ...")
+        val filesFlag = flagString(args, "--files")
+        val extFilter = (flagString(args, "--ext") ?: "all").lowercase()
+        val candidateFiles = if (!filesFlag.isNullOrBlank()) {
+            filesFlag.split(',').map { it.trim() }.filter { it.isNotEmpty() }.map { requireExistingFile(workspaceDir, it) }
+        } else {
+            workspaceDir.listFiles()
+                ?.filter { it.isFile }
+                ?.filter { extFilter == "all" || it.extension.equals(extFilter, ignoreCase = true) }
+                ?.sortedBy { it.name.lowercase() }
+                .orEmpty()
+        }
+
+        return when (action) {
+            "format-a4" -> {
+                val landscape = args.any { it.equals("--landscape", true) }
+                val margins = flagString(args, "--margins") ?: "standard"
+                val touched = mutableListOf<File>()
+                val logs = mutableListOf<String>()
+                for (f in candidateFiles) {
+                    when (f.extension.lowercase()) {
+                        "docx" -> {
+                            KotlinOoxmlEngine.formatDocxA4(f, landscape = landscape, marginsPreset = margins)
+                            touched.add(f)
+                            logs.add("OK ${f.name} (DOCX)")
+                        }
+                        "xlsx" -> {
+                            KotlinOoxmlEngine.formatXlsxA4(f, landscape = landscape, marginsPreset = margins)
+                            touched.add(f)
+                            logs.add("OK ${f.name} (XLSX)")
+                        }
+                        "pdf" -> {
+                            PdfEngine.formatPdfA4(context, f, landscape = landscape)
+                            touched.add(f)
+                            logs.add("OK ${f.name} (PDF)")
+                        }
+                    }
+                }
+                if (touched.isEmpty()) CliResult(0, "No DOCX/XLSX/PDF files matched for batch format-a4.")
+                else CliResult(0, "Batch formatted ${touched.size} file(s) for A4:\n" + logs.joinToString("\n"), touchedFiles = touched)
+            }
+            "info" -> {
+                if (candidateFiles.isEmpty()) return CliResult(0, "No matching files in workspace.")
+                val out = candidateFiles.joinToString("\n\n---\n") { f ->
+                    cmdInfo(workspaceDir, listOf(f.name)).stdout
+                }
+                CliResult(0, clipOutput(out, 35_000))
+            }
+            "audit" -> {
+                val xlsxFiles = candidateFiles.filter { it.extension.equals("xlsx", true) }
+                if (xlsxFiles.isEmpty()) return CliResult(0, "No XLSX files found for batch audit.")
+                val touched = mutableListOf<File>()
+                val sb = StringBuilder()
+                for (f in xlsxFiles) {
+                    val report = XlsxFormulaEngine.auditWorkbook(f, recalculate = true)
+                    if (report.recalculatedCount > 0) touched.add(f)
+                    sb.appendLine("${f.name}: ${report.totalFormulas} formula(s), ${report.issues.size} issue(s)")
+                    report.issues.take(5).forEach { sb.appendLine("  - $it") }
+                }
+                CliResult(0, sb.toString().trim(), touchedFiles = touched)
+            }
+            "watermark" -> {
+                val wmText = flagString(args, "--text") ?: return CliResult(1, "", "Missing --text for batch watermark")
+                val opacity = flagFloat(args, "--opacity") ?: 0.22f
+                val angle = flagFloat(args, "--angle") ?: 45f
+                val color = flagString(args, "--color") ?: "#DC2626"
+                val pdfs = candidateFiles.filter { it.extension.equals("pdf", true) }
+                if (pdfs.isEmpty()) return CliResult(0, "No PDF files found for batch watermark.")
+                pdfs.forEach { f -> PdfEngine.addWatermark(context, f, f, wmText, opacity, angle, color) }
+                CliResult(0, "Watermarked ${pdfs.size} PDF file(s) with '$wmText': ${pdfs.joinToString { it.name }}", touchedFiles = pdfs)
+            }
+            "merge-pdf" -> {
+                val outName = flagString(args, "--out") ?: "batch_merged.pdf"
+                val pdfs = candidateFiles.filter { it.extension.equals("pdf", true) && !it.name.equals(outName, true) }
+                if (pdfs.size < 2) return CliResult(1, "", "Need at least 2 PDF files to merge.")
+                val outFile = resolveSafe(workspaceDir, outName)
+                PdfEngine.merge(context, pdfs, outFile)
+                CliResult(0, "Batch merged ${pdfs.size} PDFs -> ${outFile.name}.", touchedFiles = listOf(outFile))
+            }
+            else -> CliResult(1, "", "Unknown batch action '$action'. Use: format-a4|info|audit|watermark|merge-pdf")
         }
     }
 
@@ -531,7 +748,14 @@ class OfficeCliExecutor(private val context: Context) {
         return when (val ext = file.extension.lowercase()) {
             "pdf" -> PdfEngine.readPages(context, file)
             "txt", "md", "csv", "json", "xml", "log", "html", "htm", "bas", "yml", "yaml" -> file.readText()
-            "png", "jpg", "jpeg", "webp", "bmp", "gif" -> "[Image file: ${file.name}, ${formatBytes(file.length())}]"
+            "png", "jpg", "jpeg", "webp", "bmp", "gif" -> {
+                val ocr = runCatching { MlKitOcrEngine.ocrImageFile(file) }.getOrDefault("")
+                if (ocr.isNotBlank()) {
+                    "[Image file: ${file.name}, ${formatBytes(file.length())}]\n[OCR trên thiết bị]\n$ocr"
+                } else {
+                    "[Image file: ${file.name}, ${formatBytes(file.length())}]"
+                }
+            }
             else -> {
                 NativeOxideBridge.extractText(file.absolutePath).getOrElse {
                     when (ext) {
@@ -570,6 +794,49 @@ class OfficeCliExecutor(private val context: Context) {
         }
     }
 
+    private fun parseHeadersFlag(raw: String): List<String> {
+        val t = raw.trim()
+        if (t.startsWith("[")) {
+            val arr = runCatching { Json.parseToJsonElement(t).jsonArray }.getOrNull()
+            if (arr != null) {
+                return arr.map { (it as? JsonPrimitive)?.content ?: it.toString() }
+            }
+        }
+        return t.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+    }
+
+    private fun parseJsonRowsInput(rawJson: String, headersFlag: String? = null): List<List<String>> {
+        val arr = Json.parseToJsonElement(rawJson.trim()).jsonArray
+        val out = mutableListOf<List<String>>()
+        if (!headersFlag.isNullOrBlank()) {
+            out.add(parseHeadersFlag(headersFlag))
+        }
+        for (el in arr) {
+            val rowArr = el as? JsonArray ?: continue
+            out.add(rowArr.map { cell -> (cell as? JsonPrimitive)?.content ?: cell.toString() })
+        }
+        return out
+    }
+
+    private fun positionalArgsAfterCommand(rest: List<String>): List<String> {
+        val out = mutableListOf<String>()
+        var skipNext = false
+        for (tok in rest) {
+            if (skipNext) {
+                skipNext = false
+                continue
+            }
+            if (tok.startsWith("--")) {
+                if (tok !in setOf("--landscape", "--recalc", "--no-page-num")) {
+                    skipNext = true
+                }
+                continue
+            }
+            out.add(tok)
+        }
+        return out
+    }
+
     private fun flagString(args: List<String>, flag: String): String? {
         val idx = args.indexOf(flag)
         return if (idx >= 0 && idx + 1 < args.size) args[idx + 1] else null
@@ -577,6 +844,9 @@ class OfficeCliExecutor(private val context: Context) {
 
     private fun flagInt(args: List<String>, flag: String): Int? =
         flagString(args, flag)?.toIntOrNull()
+
+    private fun flagFloat(args: List<String>, flag: String): Float? =
+        flagString(args, flag)?.toFloatOrNull()
 
     private fun clipOutput(text: String, maxChars: Int): String {
         return if (text.length <= maxChars) text
@@ -586,13 +856,14 @@ class OfficeCliExecutor(private val context: Context) {
     private fun helpText(): String = """
         NexoAI Office CLI (sandboxed to active workspace):
         - office ls | office info <file> | office search <file> <query> | office compare <fileA> <fileB>
-        - office markdown <file> | office replace <file> <find> <replace>
+        - office markdown <file> | office ocr <image_or_pdf> | office replace <file> <find> <replace>
         - office xlsx sheets|read|set|create|create-book|add-sheet|set-range|append-rows|audit|format-a4
         - office vba create <out.bas> --code "..." [--module ModuleName]
-        - office docx create <out.docx> --md "..." [--preset official|contract|report|modern] [--header "..."] [--footer "..."]
-        - office docx append <file> "<text>" | office docx format-a4 <file> | office docx mail-merge <tpl.docx> <data.xlsx>
-        - office pptx slides <file> | office pptx create <out.pptx> --md "..." [--theme navy|minimal|dark|emerald|warm]
-        - office pdf info|read|search|extract-blocks|translate-overlay|create|from-images|merge|split|format-a4
+        - office docx create <out.docx> --md "..." [--preset official|contract|report|modern] (supports ![caption](img.png))
+        - office docx append|add-image|format-a4|mail-merge
+        - office pptx slides|create|add-image (supports ![caption](img.png) & slide image insertion)
+        - office pdf info|read|ocr|search|extract-blocks|translate-overlay|create|from-images|merge|split|format-a4|watermark|stamp-image|render-pages
+        - office batch format-a4|info|audit|watermark|merge-pdf
     """.trimIndent()
 
     companion object {

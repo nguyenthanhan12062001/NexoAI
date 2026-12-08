@@ -268,9 +268,14 @@ class MainActivity : ComponentActivity() {
                                                 onOpenSettings = { vm.openSettings(true) },
                                                 onOpenFileByName = vm::openFileByNameInActiveWorkspace,
                                                 onOpenDocumentsTab = { vm.selectTab(MainTab.DOCUMENTS) },
+                                                onExportMessageDoc = { content, format ->
+                                                    vm.exportAssistantMessageToDoc(content, format, openPreviewAfter = true)
+                                                },
                                                 activeSkillsPluginsCount = activeSkillsPluginsCount,
                                                 onOpenSkillsPlugins = { vm.openSkillsPlugins(true) },
                                                 onOpenScanPdf = { vm.openScanToPdf(true) },
+                                                onGetSavedScrollState = vm::getChatScrollState,
+                                                onSaveScrollState = vm::saveChatScrollState,
                                                 onDrawerOpenChanged = { open -> isChatDrawerOpen = open },
                                                 onModelPillPositioned = { rect ->
                                                     targetBounds[DiscoveryTarget.MODEL_PILL] = rect

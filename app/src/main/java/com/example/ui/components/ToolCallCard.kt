@@ -16,15 +16,18 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
@@ -39,10 +42,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.agent.TaskPlanItem
 import com.example.agent.ToolStepProgress
 import com.example.agent.ToolStepStatus
 import com.example.ui.i18n.LocalAppStrings
@@ -61,48 +67,49 @@ fun ThinkingBlock(
     if (thinkingText.isBlank()) return
     val colors = LocalNexoColors.current
     val strings = LocalAppStrings.current
-    var expanded by remember(isLive) { mutableStateOf(isLive) }
+    var expanded by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier
-            .fillMaxWidth()
+            .then(if (expanded) Modifier.fillMaxWidth() else Modifier.wrapContentWidth())
             .animateContentSize()
-            .clip(RoundedCornerShape(12.dp))
-            .background(colors.surfaceElevated.copy(alpha = 0.65f))
-            .border(1.dp, colors.border, RoundedCornerShape(12.dp))
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.surfaceElevated.copy(alpha = 0.72f))
+            .border(1.dp, colors.border, RoundedCornerShape(14.dp))
             .clickable { expanded = !expanded }
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .padding(horizontal = 11.dp, vertical = 7.dp),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = if (expanded) Modifier.fillMaxWidth() else Modifier.wrapContentWidth(),
         ) {
             Icon(
                 imageVector = Icons.Rounded.Psychology,
                 contentDescription = strings.thinkingDone,
                 tint = colors.accentSecondary,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(15.dp),
             )
             Spacer(Modifier.width(6.dp))
             Text(
                 text = if (isLive) strings.thinkingLive else strings.thinkingDone,
                 style = MaterialTheme.typography.labelMedium,
                 color = colors.textSecondary,
-                modifier = Modifier.weight(1f),
+                modifier = if (expanded) Modifier.weight(1f) else Modifier,
             )
             if (isLive) {
+                Spacer(Modifier.width(6.dp))
                 CircularProgressIndicator(
                     strokeWidth = 1.8.dp,
                     modifier = Modifier.size(12.dp),
                     color = colors.accentSecondary,
                 )
-                Spacer(Modifier.width(6.dp))
             }
+            Spacer(Modifier.width(4.dp))
             Icon(
                 imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                 contentDescription = null,
                 tint = colors.textSecondary,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(17.dp),
             )
         }
         AnimatedVisibility(visible = expanded) {
@@ -369,6 +376,112 @@ fun OfficeCliToolCard(
                     .background(colors.bg.copy(alpha = 0.7f))
                     .padding(8.dp),
             )
+        }
+    }
+}
+
+@Composable
+fun TaskPlanCard(
+    goal: String,
+    tasks: List<TaskPlanItem>,
+    modifier: Modifier = Modifier,
+) {
+    if (tasks.isEmpty()) return
+    val colors = LocalNexoColors.current
+    val strings = LocalAppStrings.current
+    val doneCount = tasks.count { it.status.equals("done", true) }
+
+    Column(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.surface)
+            .border(1.dp, colors.accentPrimary.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .padding(12.dp)
+            .testTag("task_plan_card"),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Checklist,
+                contentDescription = strings.taskPlanTitle,
+                tint = colors.accentSecondary,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(7.dp))
+            Text(
+                text = goal.ifBlank { strings.taskPlanTitle },
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.textPrimary,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "$doneCount/${tasks.size}",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (doneCount == tasks.size) NexoSuccess else colors.accentSecondary,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(99.dp))
+                    .background(
+                        if (doneCount == tasks.size) NexoSuccess.copy(alpha = 0.14f)
+                        else colors.accentPrimary.copy(alpha = 0.14f),
+                    )
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            tasks.forEach { item ->
+                val isDone = item.status.equals("done", true)
+                val isRunning = item.status.equals("in_progress", true)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(
+                            if (isRunning) colors.accentPrimary.copy(alpha = 0.08f)
+                            else colors.surfaceElevated.copy(alpha = 0.55f),
+                        )
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                ) {
+                    when {
+                        isDone -> Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = "Done",
+                            tint = NexoSuccess,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        isRunning -> CircularProgressIndicator(
+                            strokeWidth = 2.dp,
+                            color = colors.accentSecondary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        else -> Icon(
+                            imageVector = Icons.Rounded.RadioButtonUnchecked,
+                            contentDescription = "Pending",
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = item.title,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isDone) colors.textSecondary else colors.textPrimary,
+                        fontWeight = if (isRunning) FontWeight.SemiBold else FontWeight.Normal,
+                        textDecoration = if (isDone) TextDecoration.LineThrough else null,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
         }
     }
 }
