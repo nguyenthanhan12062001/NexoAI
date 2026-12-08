@@ -79,11 +79,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        var initialShareIntent: Intent? = null
         if (savedInstanceState == null) {
-            dispatchIncomingShareIntent(intent)
+            initialShareIntent = intent
         }
         setContent {
             val vm = mainVm
+            LaunchedEffect(Unit) {
+                initialShareIntent?.let {
+                    dispatchIncomingShareIntent(it)
+                    initialShareIntent = null
+                }
+            }
             val settings by vm.settings.collectAsStateWithLifecycle()
             val workspaces by vm.workspaces.collectAsStateWithLifecycle()
             val activeWorkspace by vm.activeWorkspace.collectAsStateWithLifecycle()
