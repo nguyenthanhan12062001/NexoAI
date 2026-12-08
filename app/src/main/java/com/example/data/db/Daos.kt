@@ -1,0 +1,136 @@
+package com.example.data.db
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface WorkspaceDao {
+    @Query("SELECT * FROM workspaces ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<WorkspaceEntity>>
+
+    @Query("SELECT * FROM workspaces ORDER BY updatedAt DESC")
+    suspend fun getAll(): List<WorkspaceEntity>
+
+    @Query("SELECT * FROM workspaces WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): WorkspaceEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(workspace: WorkspaceEntity)
+
+    @Query("UPDATE workspaces SET name = :name, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun rename(id: String, name: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE workspaces SET updatedAt = :updatedAt WHERE id = :id")
+    suspend fun touch(id: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM workspaces WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM workspaces")
+    suspend fun clearAll()
+}
+
+@Dao
+interface DocumentDao {
+    @Query("SELECT * FROM documents WHERE workspaceId = :workspaceId ORDER BY isTemplate DESC, importedAt DESC")
+    fun observeByWorkspace(workspaceId: String): Flow<List<DocumentEntity>>
+
+    @Query("SELECT * FROM documents WHERE workspaceId = :workspaceId ORDER BY isTemplate DESC, importedAt DESC")
+    suspend fun getByWorkspace(workspaceId: String): List<DocumentEntity>
+
+    @Query("SELECT * FROM documents WHERE id IN (:ids)")
+    suspend fun getByIds(ids: List<String>): List<DocumentEntity>
+
+    @Query("SELECT * FROM documents WHERE workspaceId = :workspaceId AND fileName = :fileName LIMIT 1")
+    suspend fun findByName(workspaceId: String, fileName: String): DocumentEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(doc: DocumentEntity)
+
+    @Query("UPDATE documents SET fileName = :newName, relativePath = :newName WHERE id = :id")
+    suspend fun rename(id: String, newName: String)
+
+    @Query("UPDATE documents SET isTemplate = :isTemplate WHERE id = :id")
+    suspend fun setTemplate(id: String, isTemplate: Boolean)
+
+    @Query("DELETE FROM documents WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface ChatDao {
+    @Query("SELECT * FROM chat_sessions WHERE workspaceId = :workspaceId ORDER BY updatedAt DESC")
+    fun observeSessions(workspaceId: String): Flow<List<ChatSessionEntity>>
+
+    @Query("SELECT * FROM chat_sessions WHERE id = :sessionId LIMIT 1")
+    suspend fun getSession(sessionId: String): ChatSessionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSession(session: ChatSessionEntity)
+
+    @Query("UPDATE chat_sessions SET title = :title, updatedAt = :updatedAt WHERE id = :sessionId")
+    suspend fun updateTitle(sessionId: String, title: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE chat_sessions SET providerId = :providerId, modelId = :modelId, updatedAt = :updatedAt WHERE id = :sessionId")
+    suspend fun updateModel(sessionId: String, providerId: String, modelId: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE chat_sessions SET attachedDocIdsJson = :attachedJson, updatedAt = :updatedAt WHERE id = :sessionId")
+    suspend fun updateAttachedDocs(sessionId: String, attachedJson: String, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE chat_sessions SET compactedSummary = :summary, updatedAt = :updatedAt WHERE id = :sessionId")
+    suspend fun updateCompactedSummary(sessionId: String, summary: String?, updatedAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM chat_sessions WHERE id = :sessionId")
+    suspend fun deleteSession(sessionId: String)
+
+    @Query("SELECT * FROM chat_messages WHERE sessionId = :sessionId ORDER BY createdAt ASC")
+    fun observeMessages(sessionId: String): Flow<List<ChatMessageEntity>>
+
+    @Query("SELECT * FROM chat_messages WHERE sessionId = :sessionId ORDER BY createdAt ASC")
+    suspend fun getMessages(sessionId: String): List<ChatMessageEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMessage(message: ChatMessageEntity)
+
+    @Query("DELETE FROM chat_messages WHERE sessionId = :sessionId")
+    suspend fun deleteMessagesForSession(sessionId: String)
+}
+
+@Dao
+interface MemoryDao {
+    @Query("SELECT * FROM memory_notes ORDER BY importance DESC, updatedAt DESC")
+    fun observeAll(): Flow<List<MemoryNoteEntity>>
+
+    @Query("SELECT * FROM memory_notes WHERE scope = 'global' OR (scope = 'workspace' AND workspaceId = :workspaceId) ORDER BY importance DESC, updatedAt DESC")
+    suspend fun getRelevantForWorkspace(workspaceId: String): List<MemoryNoteEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(note: MemoryNoteEntity)
+
+    @Query("DELETE FROM memory_notes WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM memory_notes")
+    suspend fun clearAll()
+}
+
+@Dao
+interface DocumentChunkDao {
+    @Query("SELECT * FROM document_chunks WHERE documentId = :documentId ORDER BY chunkIndex ASC")
+    suspend fun getByDocument(documentId: String): List<DocumentChunkEntity>
+
+    @Query("SELECT * FROM document_chunks WHERE workspaceId = :workspaceId")
+    suspend fun getByWorkspace(workspaceId: String): List<DocumentChunkEntity>
+
+    @Query("SELECT * FROM document_chunks WHERE documentId IN (:documentIds)")
+    suspend fun getByDocuments(documentIds: List<String>): List<DocumentChunkEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(chunks: List<DocumentChunkEntity>)
+
+    @Query("DELETE FROM document_chunks WHERE documentId = :documentId")
+    suspend fun deleteForDocument(documentId: String)
+}

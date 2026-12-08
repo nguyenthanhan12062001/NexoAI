@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "workflowSystemName": "NexoAI CI/CD Lifecycle",
+  "currentWorkflowVersion": "2.0.0",
+  "workflowTagPrefix": "wf-v",
+  "appTagNote": "Workflow tags (wf-vX.Y.Z) are strictly separated from application release tags (vX.Y.Z / vX.Y.Z-beta.N).",
+  "trackedPaths": [
+    ".github/workflows/",
+    ".github/workflow-versions.json",
+    "scripts/ci/",
+    "gradle/versioning.gradle.kts"
+  ],
+  "classificationRules": {
+    "patch": "Sửa lỗi YAML, tinh chỉnh thông báo log, cập nhật comment hoặc điều chỉnh nhỏ không đổi luồng hay input/output.",
+    "minor": "Bổ sung bước kiểm tra mới, thêm artifact metadata hoặc chức năng tương thích ngược với workflow cũ.",
+    "breaking": "Thay đổi cấu trúc job, input/output của reusable workflow, thay đổi secrets/permissions bắt buộc, hoặc thay đổi quy trình phát hành."
+  },
+  "toolchainBaseline": {
+    "java": "17",
+    "agp": "9.1.1",
+    "kotlin": "2.4.21",
+    "compileSdk": 36,
+    "minSdk": 24,
+    "ndk": "r27c",
+    "rustTargets": [
+      "aarch64-linux-android",
+      "armv7-linux-androideabi",
+      "x86_64-linux-android"
+    ]
+  },
+  "workflows": {
+    ".github/workflows/ci-validation.yml": {
+      "role": "validation",
+      "requiredPermissions": ["contents:read"],
+      "description": "Kiểm tra tính hợp lệ của version.json, lịch sử Git, workflow lifecycle và biên dịch Kotlin."
+    },
+    ".github/workflows/reusable-android-build.yml": {
+      "role": "reusable-build",
+      "requiredPermissions": ["contents:read"],
+      "requiredSecrets": [
+        "RELEASE_KEYSTORE_BASE64",
+        "RELEASE_STORE_PASSWORD",
+        "RELEASE_KEY_PASSWORD",
+        "RELEASE_KEY_ALIAS"
+      ],
+      "description": "Workflow tái sử dụng build Rust office_oxide_jni, biên dịch APK Debug/Release, ký APK bằng 4 secret và xuất build-provenance.json."
+    },
+    ".github/workflows/release-stable.yml": {
+      "role": "release-stable",
+      "requiredPermissions": ["contents:write"],
+      "description": "Phát hành bản Stable (Latest Release) khi đẩy tag vX.Y.Z hoặc kích hoạt thủ công sau khi validation đạt."
+    },
+    ".github/workflows/release-beta.yml": {
+      "role": "release-beta",
+      "requiredPermissions": ["contents:write"],
+      "description": "Phát hành bản Beta (Prerelease, không thay thế Stable Latest) khi đẩy tag vX.Y.Z-beta.N hoặc kích hoạt thủ công."
+    },
+    ".github/workflows/workflow-audit.yml": {
+      "role": "workflow-governance",
+      "requiredPermissions": ["contents:read"],
+      "description": "Tự động kiểm toán, so sánh diff và phân loại mức độ ảnh hưởng (patch/minor/breaking) khi thay đổi hệ thống CI/CD."
+    }
+  },
+  "milestones": [
+    {
+      "workflowVersion": "1.0.0",
+      "tag": "wf-v1.0.0",
+      "date": "2026-12-08",
+      "changeType": "minor",
+      "summary": "Khởi tạo workflow build Rust JNI và Debug APK đơn lẻ (android-build.yml)."
+    },
+    {
+      "workflowVersion": "2.0.0",
+      "tag": "wf-v2.0.0",
+      "date": "2026-12-08",
+      "changeType": "breaking",
+      "summary": "Tách kiến trúc CI Validation, Reusable JNI+APK Build (ký bằng 4 release secrets), Release Stable/Beta độc lập, Changelog tự động, Provenance truy nguyên và Workflow Audit."
+    }
+  ]
+}

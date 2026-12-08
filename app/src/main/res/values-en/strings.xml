@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">NexoAI</string>
+    <string name="tab_chat">Chat</string>
+    <string name="tab_documents">Documents</string>
+    <string name="action_settings">Settings</string>
+    <string name="action_history">Chat History</string>
+    <string name="action_back">Back</string>
+    <string name="action_send">Send message</string>
+    <string name="action_stop">Stop response</string>
+    <string name="action_attach">Attach files</string>
+    <string name="action_import_files">Import documents</string>
+    <string name="action_new_chat">New chat</string>
+    <string name="action_new_workspace">Create new Workspace</string>
+    <string name="chat_greeting_title">Hello!</string>
+    <string name="chat_greeting_subtitle">I am NexoAI, your all-purpose AI assistant for work and office document processing.</string>
+    <string name="chat_input_placeholder">Type your message...</string>
+    <string name="docs_search_placeholder">Search documents...</string>
+    <string name="docs_banner_title">Smart Assistant</string>
+    <string name="docs_banner_subtitle">Pick 1 or multiple documents to summarize, analyze, and open a new chat immediately</string>
+</resources>

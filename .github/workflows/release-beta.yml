@@ -1,0 +1,104 @@
+name: Release Beta
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+-beta.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      confirm_beta:
+        description: 'Type RELEASE_BETA to publish Beta prerelease'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nexoai-release-beta
+  cancel-in-progress: false
+
+jobs:
+  validate-beta:
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      release_notes: ${{ steps.check.outputs.release_notes }}
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify Beta tag & separation from Stable
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.confirm_beta }}" != "RELEASE_BETA" ]; then
+            echo "::error::Confirmation must equal RELEASE_BETA"
+            exit 1
+          fi
+          META=$(python3 scripts/ci/version_guard.py --repo-root . --print-channel beta)
+          TAG=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tag"])' "$META")
+          NOTES=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["releaseNotes"])' "$META")
+          VCODE=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["versionCode"])' "$META")
+
+          if [ "${{ github.ref_type }}" = "tag" ] && [ "${{ github.ref_name }}" != "$TAG" ]; then
+            echo "::error::Git tag '${{ github.ref_name }}' does not match version.json beta.tag '$TAG'"
+            exit 1
+          fi
+
+          python3 scripts/ci/version_guard.py --repo-root . --strict-git $( [ "${{ github.ref_type }}" = "tag" ] && echo "--verify-tag $TAG" )
+          python3 scripts/ci/workflow_guard.py --repo-root . validate
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Beta Release '$TAG' already exists!"
+            exit 1
+          fi
+
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          {
+            echo "release_notes<<EOF"
+            echo "## NexoAI Beta $TAG (versionCode: $VCODE)"
+            echo ""
+            echo "$NOTES"
+            echo ""
+            echo "_Prerelease channel — does not replace Stable Latest. Commit: ${{ github.sha }}_"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate-beta
+    uses: ./.github/workflows/reusable-android-build.yml
+    with:
+      channel: beta
+      build_type: release
+      strict_git: true
+      verify_tag: ${{ github.ref_type == 'tag' && needs.validate-beta.outputs.release_tag || '' }}
+    secrets:
+      RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+      RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+      RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+      RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+
+  publish:
+    needs: [validate-beta, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download signed Beta APK and provenance
+        uses: actions/download-artifact@v4
+        with:
+          name: nexoai-beta-v${{ needs.build.outputs.version_name }}
+          path: dist
+
+      - name: Publish Beta Prerelease (never replaces Stable Latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.validate-beta.outputs.release_tag }}"
+          gh release create "$TAG" dist/* \
+            --title "NexoAI Beta $TAG" \
+            --notes "${{ needs.validate-beta.outputs.release_notes }}" \
+            --prerelease \
+            --latest=false

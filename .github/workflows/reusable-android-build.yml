@@ -1,0 +1,207 @@
+name: Reusable Android JNI & Signed APK Build
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        description: 'Build channel (stable or beta)'
+        required: true
+        type: string
+      build_type:
+        description: 'Gradle build type (debug or release)'
+        required: true
+        type: string
+      strict_git:
+        description: 'Enforce strict Git history validation'
+        required: false
+        default: true
+        type: boolean
+      verify_tag:
+        description: 'Optional Git release tag to verify'
+        required: false
+        default: ''
+        type: string
+    secrets:
+      RELEASE_KEYSTORE_BASE64:
+        required: false
+      RELEASE_STORE_PASSWORD:
+        required: false
+      RELEASE_KEY_PASSWORD:
+        required: false
+      RELEASE_KEY_ALIAS:
+        required: false
+    outputs:
+      version_name:
+        description: 'Resolved application versionName from version.json'
+        value: ${{ jobs.build.outputs.version_name }}
+      version_code:
+        description: 'Resolved application versionCode from version.json'
+        value: ${{ jobs.build.outputs.version_code }}
+      apk_path:
+        description: 'Built APK file path'
+        value: ${{ jobs.build.outputs.apk_path }}
+      provenance_path:
+        description: 'Generated build-provenance.json path'
+        value: ${{ jobs.build.outputs.provenance_path }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version_name: ${{ steps.meta.outputs.version_name }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      apk_path: ${{ steps.locate_apk.outputs.apk_path }}
+      provenance_path: ${{ steps.provenance.outputs.provenance_path }}
+
+    steps:
+      - name: Checkout full Git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version metadata from version.json
+        id: meta
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("version.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          ch = "${{ inputs.channel }}"
+          entry = data[ch]
+          wf = json.load(open(".github/workflow-versions.json", "r", encoding="utf-8"))
+          print(f"version_name={entry['versionName']}")
+          print(f"version_code={entry['versionCode']}")
+          print(f"tag={entry['tag']}")
+          print(f"workflow_version={wf['currentWorkflowVersion']}")
+          PY
+
+      - name: Validate version history before build
+        run: |
+          TAG_ARG=""
+          if [ -n "${{ inputs.verify_tag }}" ]; then
+            TAG_ARG="--verify-tag ${{ inputs.verify_tag }}"
+          fi
+          STRICT_ARG=""
+          if [ "${{ inputs.strict_git }}" = "true" ]; then
+            STRICT_ARG="--strict-git"
+          fi
+          python3 scripts/ci/version_guard.py --repo-root . $STRICT_ARG $TAG_ARG
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Install Rust toolchain & Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Set up Android NDK r27c
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+
+      - name: Build Rust office_oxide_jni (.so)
+        working-directory: studio/office_oxide
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            -o ../../app/src/main/jniLibs \
+            build --release -p office_oxide_jni
+
+      - name: Decode Release Keystore (if release build)
+        if: inputs.build_type == 'release'
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+        run: |
+          if [ -z "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "::error::Missing RELEASE_KEYSTORE_BASE64 secret for release build."
+            exit 1
+          fi
+          if [ -n "$RELEASE_KEY_ALIAS" ] && [ "$RELEASE_KEY_ALIAS" != "upload" ]; then
+            echo "::warning::RELEASE_KEY_ALIAS is '$RELEASE_KEY_ALIAS'; app/build.gradle.kts expects 'upload'."
+          fi
+          echo "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/release-keystore.jks"
+
+      - name: Grant gradlew permission
+        run: chmod +x gradlew
+
+      - name: Build Android APK (${{ inputs.build_type }})
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release-keystore.jks
+          STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            ./gradlew assembleRelease -PbuildChannel=${{ inputs.channel }} -PstrictGit=${{ inputs.strict_git }} --no-daemon
+          else
+            ./gradlew assembleDebug -PbuildChannel=${{ inputs.channel }} -PstrictGit=${{ inputs.strict_git }} --no-daemon
+          fi
+
+      - name: Locate & Copy Named APK
+        id: locate_apk
+        run: |
+          mkdir -p build-artifacts
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          else
+            SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          fi
+          DEST="build-artifacts/NexoAI-${{ inputs.channel }}-v${{ steps.meta.outputs.version_name }}.apk"
+          cp "$SRC" "$DEST"
+          echo "apk_path=$DEST" >> "$GITHUB_OUTPUT"
+
+      - name: Generate Build Provenance Metadata
+        id: provenance
+        run: |
+          APK_PATH="${{ steps.locate_apk.outputs.apk_path }}"
+          APK_SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
+          PROV_PATH="build-artifacts/build-provenance-${{ inputs.channel }}-v${{ steps.meta.outputs.version_name }}.json"
+          cat > "$PROV_PATH" <<EOF
+          {
+            "appName": "NexoAI",
+            "applicationId": "com.nexo.officeai",
+            "channel": "${{ inputs.channel }}",
+            "versionName": "${{ steps.meta.outputs.version_name }}",
+            "versionCode": ${{ steps.meta.outputs.version_code }},
+            "sourceCommitSha": "${{ github.sha }}",
+            "gitRef": "${{ github.ref }}",
+            "workflowFile": ".github/workflows/reusable-android-build.yml",
+            "callerWorkflow": "${{ github.workflow }}",
+            "workflowSystemVersion": "${{ steps.meta.outputs.workflow_version }}",
+            "runId": "${{ github.run_id }}",
+            "runNumber": "${{ github.run_number }}",
+            "externalActions": [
+              "actions/checkout@v4",
+              "actions/setup-java@v4",
+              "dtolnay/rust-toolchain@stable",
+              "nttld/setup-ndk@v1",
+              "actions/upload-artifact@v4"
+            ],
+            "artifactFile": "$(basename "$APK_PATH")",
+            "artifactSha256": "$APK_SHA256"
+          }
+          EOF
+          echo "provenance_path=$PROV_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Build Artifacts & Provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexoai-${{ inputs.channel }}-v${{ steps.meta.outputs.version_name }}
+          path: build-artifacts/
+          retention-days: 30

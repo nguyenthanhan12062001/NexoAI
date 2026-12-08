@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = [".", "crates/office_oxide_cli", "crates/office_oxide_mcp"]
+members = [".", "crates/office_oxide_cli", "crates/office_oxide_mcp", "crates/office_oxide_jni"]
 exclude = ["bench_rust", "fuzz"]
 
 # Clippy lint configuration shared by every workspace member and every target

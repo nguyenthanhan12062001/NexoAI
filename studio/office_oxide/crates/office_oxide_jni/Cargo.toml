@@ -1,0 +1,19 @@
+[package]
+name = "office_oxide_jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "JNI bindings for office_oxide on Android"
+
+[lints]
+workspace = true
+
+[lib]
+name = "office_oxide_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+office_oxide = { path = "../.." }
+jni = "0.21"
+serde_json = "1"

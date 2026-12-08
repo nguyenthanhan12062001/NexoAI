@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "appId": "com.nexo.officeai",
+  "appName": "NexoAI",
+  "activeChannel": "stable",
+  "nextVersionCode": 3,
+  "stable": {
+    "versionName": "1.0.0",
+    "versionCode": 1,
+    "minSupportedVersionCode": 1,
+    "tag": "v1.0.0",
+    "releaseDate": "2026-12-08",
+    "status": "released",
+    "releaseNotes": "Phát hành chính thức NexoAI v1.0.0: Trợ lý AI xử lý tài liệu văn phòng theo Workspace, công cụ Office CLI (Rust JNI + Kotlin OOXML + PDFBox), đa ngôn ngữ (Tiếng Việt / English / Bahasa Indonesia), bộ nhớ AI dài hạn cục bộ, Local RAG tìm kiếm tài liệu và tự động cập nhật từ GitHub Releases."
+  },
+  "beta": {
+    "versionName": "1.0.0-beta.1",
+    "versionCode": 2,
+    "minSupportedVersionCode": 1,
+    "tag": "v1.0.0-beta.1",
+    "releaseDate": "2026-12-08",
+    "status": "standby",
+    "releaseNotes": "Nhánh Beta sẵn sàng cho các bản thử nghiệm tiếp theo."
+  },
+  "history": [
+    {
+      "channel": "stable",
+      "versionName": "1.0.0",
+      "versionCode": 1,
+      "minSupportedVersionCode": 1,
+      "tag": "v1.0.0",
+      "releaseDate": "2026-12-08",
+      "releaseNotes": "Phát hành chính thức NexoAI v1.0.0: Trợ lý AI xử lý tài liệu văn phòng theo Workspace, Office CLI, Prompt Cache, Local RAG & Long-Term Memory, đa ngôn ngữ Việt/Anh/Indonesia và Auto Update."
+    }
+  ]
+}

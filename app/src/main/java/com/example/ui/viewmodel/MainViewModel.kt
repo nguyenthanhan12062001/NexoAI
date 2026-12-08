@@ -1,0 +1,798 @@
+package com.example.ui.viewmodel
+
+import android.app.Application
+import android.content.Intent
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.core.content.FileProvider
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.NexoApp
+import com.example.agent.StreamingTurnState
+import com.example.data.AccentPreset
+import com.example.data.AppFontFamilyOption
+import com.example.data.AppSettings
+import com.example.data.ChatBackgroundPreset
+import com.example.data.FallbackRule
+import com.example.data.FontScalePreset
+import com.example.data.db.ChatMessageEntity
+import com.example.data.db.ChatSessionEntity
+import com.example.data.db.DocumentEntity
+import com.example.data.db.MemoryNoteEntity
+import com.example.data.db.WorkspaceEntity
+import com.example.llm.CatalogModel
+import com.example.llm.KiloCatalogService
+import com.example.office.OfficeCliExecutor
+import com.example.office.PdfEngine
+import com.example.ui.i18n.appStringsFor
+import com.example.update.DownloadProgress
+import com.example.update.StableReleaseInfo
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+
+data class QueuedPrompt(
+    val id: String = UUID.randomUUID().toString(),
+    val workspaceId: String,
+    val sessionId: String?,
+    val text: String,
+)
+
+enum class MainTab {
+    CHAT,       // LEFT pill tab (default focus on startup)
+    DOCUMENTS,  // RIGHT pill tab
+}
+
+enum class DocFilter {
+    ALL,
+    PDF,
+    DOCX,
+    XLSX,
+    PPTX,
+    OTHER,
+}
+
+data class DocumentPreviewState(
+    val document: DocumentEntity,
+    val isLoading: Boolean = true,
+    val textContent: String = "",
+    val pdfPages: List<Bitmap> = emptyList(),
+    val error: String? = null,
+)
+
+sealed interface UpdateUiState {
+    data object Idle : UpdateUiState
+    data object Checking : UpdateUiState
+    data class Available(val release: StableReleaseInfo) : UpdateUiState
+    data class Downloading(val release: StableReleaseInfo, val percent: Int) : UpdateUiState
+    data class ReadyToInstall(
+        val release: StableReleaseInfo,
+        val apkFile: File,
+        val needsInstallPermission: Boolean,
+    ) : UpdateUiState
+    data class Error(val message: String) : UpdateUiState
+}
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as NexoApp
+    private val settingsRepo = app.settingsRepository
+    private val workspaceRepo = app.workspaceRepository
+    private val chatRepo = app.chatRepository
+    private val memoryRepo = app.memoryRepository
+    private val ragRepo = app.documentRagRepository
+    private val catalogService = app.kiloCatalogService
+    private val agentEngine = app.agentEngine
+    private val cliExecutor: OfficeCliExecutor = app.officeCliExecutor
+    private val appUpdater = app.appUpdater
+
+    val settings: StateFlow<AppSettings> = settingsRepo.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
+
+    val workspaces: StateFlow<List<WorkspaceEntity>> = workspaceRepo.observeWorkspaces()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val activeWorkspace: StateFlow<WorkspaceEntity?> = combine(workspaces, settings) { list, s ->
+        list.firstOrNull { it.id == s.activeWorkspaceId } ?: list.firstOrNull()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val documents: StateFlow<List<DocumentEntity>> = activeWorkspace.flatMapLatest { ws ->
+        if (ws == null) flowOf(emptyList()) else workspaceRepo.observeDocuments(ws.id)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val memories: StateFlow<List<MemoryNoteEntity>> = memoryRepo.observeAllMemories()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val sessions: StateFlow<List<ChatSessionEntity>> = activeWorkspace.flatMapLatest { ws ->
+        if (ws == null) flowOf(emptyList()) else chatRepo.observeSessions(ws.id)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _activeSessionId = MutableStateFlow<String?>(null)
+    val activeSession: StateFlow<ChatSessionEntity?> = combine(_activeSessionId, sessions) { id, list ->
+        if (id == null) null else list.firstOrNull { it.id == id }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    val messages: StateFlow<List<ChatMessageEntity>> = activeSession.flatMapLatest { s ->
+        if (s == null) flowOf(emptyList()) else chatRepo.observeMessages(s.id)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val attachedDocs: StateFlow<List<DocumentEntity>> = combine(activeSession, documents) { session, docs ->
+        if (session == null) emptyList()
+        else {
+            val ids = chatRepo.decodeAttachedDocIds(session.attachedDocIdsJson).toSet()
+            docs.filter { it.id in ids }
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val streamState: StateFlow<StreamingTurnState> = agentEngine.streamState
+
+    private val _activeTab = MutableStateFlow(MainTab.CHAT)
+    val activeTab: StateFlow<MainTab> = _activeTab.asStateFlow()
+
+    private val _docSearchQuery = MutableStateFlow("")
+    val docSearchQuery: StateFlow<String> = _docSearchQuery.asStateFlow()
+
+    private val _docFilter = MutableStateFlow(DocFilter.ALL)
+    val docFilter: StateFlow<DocFilter> = _docFilter.asStateFlow()
+
+    private val _selectedDocIds = MutableStateFlow<Set<String>>(emptySet())
+    val selectedDocIds: StateFlow<Set<String>> = _selectedDocIds.asStateFlow()
+
+    val filteredDocuments: StateFlow<List<DocumentEntity>> =
+        combine(documents, _docSearchQuery, _docFilter) { list, query, filter ->
+            list.filter { doc ->
+                val matchesQuery = query.isBlank() || doc.fileName.contains(query.trim(), ignoreCase = true)
+                val ext = doc.extension.lowercase()
+                val matchesFilter = when (filter) {
+                    DocFilter.ALL -> true
+                    DocFilter.PDF -> ext == "pdf"
+                    DocFilter.DOCX -> ext == "docx" || ext == "doc"
+                    DocFilter.XLSX -> ext == "xlsx" || ext == "xls" || ext == "csv"
+                    DocFilter.PPTX -> ext == "pptx" || ext == "ppt"
+                    DocFilter.OTHER -> ext !in setOf("pdf", "docx", "doc", "xlsx", "xls", "csv", "pptx", "ppt")
+                }
+                matchesQuery && matchesFilter
+            }
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _kiloModels = MutableStateFlow(KiloCatalogService.defaultKiloModels())
+    val catalogModels: StateFlow<List<CatalogModel>> = combine(_kiloModels, settings) { kilo, s ->
+        catalogService.buildFullCatalog(kilo, s)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, KiloCatalogService.defaultKiloModels())
+
+    private val _isRefreshingCatalog = MutableStateFlow(false)
+    val isRefreshingCatalog: StateFlow<Boolean> = _isRefreshingCatalog.asStateFlow()
+
+    private val _showSettings = MutableStateFlow(false)
+    val showSettings: StateFlow<Boolean> = _showSettings.asStateFlow()
+
+    private val _showWorkspaceSheet = MutableStateFlow(false)
+    val showWorkspaceSheet: StateFlow<Boolean> = _showWorkspaceSheet.asStateFlow()
+
+    private val _showModelPicker = MutableStateFlow(false)
+    val showModelPicker: StateFlow<Boolean> = _showModelPicker.asStateFlow()
+
+    private val _previewState = MutableStateFlow<DocumentPreviewState?>(null)
+    val previewState: StateFlow<DocumentPreviewState?> = _previewState.asStateFlow()
+
+    private val _statusToast = MutableStateFlow<String?>(null)
+    val statusToast: StateFlow<String?> = _statusToast.asStateFlow()
+
+    private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
+    val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
+
+    private val _forceReplayOnboarding = MutableStateFlow(false)
+    val showOnboarding: StateFlow<Boolean> = combine(settings, _forceReplayOnboarding) { s, replay ->
+        !s.hasCompletedOnboarding || replay
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
+    private val _messageQueue = MutableStateFlow<List<QueuedPrompt>>(emptyList())
+    val messageQueue: StateFlow<List<QueuedPrompt>> = _messageQueue.asStateFlow()
+
+    private var activeTurnJob: Job? = null
+    private var updateDownloadJob: Job? = null
+    private var stoppedByUser = false
+
+    init {
+        viewModelScope.launch {
+            val def = workspaceRepo.ensureDefaultWorkspace()
+            val cur = settingsRepo.getSnapshot()
+            val all = workspaces.value
+            if (all.isNotEmpty() && all.none { it.id == cur.activeWorkspaceId }) {
+                settingsRepo.setActiveWorkspace(def.id)
+            }
+            workspaceRepo.syncWorkspaceFiles(cur.activeWorkspaceId)
+            refreshModels(force = false)
+
+            delay(1500)
+            checkForUpdates(manual = false)
+        }
+    }
+
+    fun clearToast() {
+        _statusToast.value = null
+    }
+
+    fun selectTab(tab: MainTab) {
+        _activeTab.value = tab
+    }
+
+    fun openSettings(open: Boolean) {
+        _showSettings.value = open
+    }
+
+    fun openWorkspaceSheet(open: Boolean) {
+        _showWorkspaceSheet.value = open
+    }
+
+    fun openModelPicker(open: Boolean) {
+        _showModelPicker.value = open
+    }
+
+    fun setDocSearchQuery(q: String) {
+        _docSearchQuery.value = q
+    }
+
+    fun setDocFilter(filter: DocFilter) {
+        _docFilter.value = filter
+    }
+
+    fun toggleDocSelection(docId: String) {
+        val current = _selectedDocIds.value.toMutableSet()
+        if (!current.add(docId)) current.remove(docId)
+        _selectedDocIds.value = current
+    }
+
+    fun clearDocSelection() {
+        _selectedDocIds.value = emptySet()
+    }
+
+    fun refreshModels(force: Boolean = true) {
+        viewModelScope.launch {
+            _isRefreshingCatalog.value = true
+            _kiloModels.value = catalogService.fetchKiloFreeModels(forceRefresh = force)
+            _isRefreshingCatalog.value = false
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Onboarding & Feature Discovery
+    // -------------------------------------------------------------------------
+
+    fun completeOnboarding() {
+        viewModelScope.launch {
+            _forceReplayOnboarding.value = false
+            settingsRepo.setOnboardingCompleted(true)
+        }
+    }
+
+    fun replayOnboarding() {
+        _showSettings.value = false
+        _activeTab.value = MainTab.CHAT
+        _forceReplayOnboarding.value = true
+    }
+
+    // -------------------------------------------------------------------------
+    // Stable-only GitHub Auto Updater
+    // -------------------------------------------------------------------------
+
+    fun checkForUpdates(manual: Boolean = true) {
+        if (_updateState.value is UpdateUiState.Downloading) return
+        viewModelScope.launch {
+            if (manual) _updateState.value = UpdateUiState.Checking
+            val res = appUpdater.checkForStableUpdate()
+            res.onSuccess { release ->
+                if (release != null) {
+                    val dismissed = settings.value.dismissedUpdateVersion
+                    if (manual || dismissed != release.versionName) {
+                        _updateState.value = UpdateUiState.Available(release)
+                    } else {
+                        _updateState.value = UpdateUiState.Idle
+                    }
+                } else {
+                    _updateState.value = UpdateUiState.Idle
+                    if (manual) {
+                        _statusToast.value = appStringsFor(settings.value.appLanguage).updateUpToDate
+                    }
+                }
+            }.onFailure { err ->
+                _updateState.value = UpdateUiState.Idle
+                if (manual) {
+                    _statusToast.value = err.message ?: "Update check failed"
+                }
+            }
+        }
+    }
+
+    fun startUpdateDownload() {
+        val current = _updateState.value
+        val release = when (current) {
+            is UpdateUiState.Available -> current.release
+            is UpdateUiState.Error -> return
+            else -> return
+        }
+        updateDownloadJob?.cancel()
+        updateDownloadJob = viewModelScope.launch {
+            _updateState.value = UpdateUiState.Downloading(release, 0)
+            appUpdater.downloadApk(release).collect { progress ->
+                when (progress) {
+                    is DownloadProgress.InProgress -> {
+                        _updateState.value = UpdateUiState.Downloading(release, progress.percent)
+                    }
+                    is DownloadProgress.Completed -> {
+                        val needsPerm = !appUpdater.canRequestPackageInstalls()
+                        _updateState.value = UpdateUiState.ReadyToInstall(
+                            release = release,
+                            apkFile = progress.apkFile,
+                            needsInstallPermission = needsPerm,
+                        )
+                    }
+                    is DownloadProgress.Failed -> {
+                        _updateState.value = UpdateUiState.Error(progress.message)
+                    }
+                }
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        val cur = _updateState.value
+        updateDownloadJob?.cancel()
+        if (cur is UpdateUiState.Available) {
+            viewModelScope.launch {
+                settingsRepo.setDismissedUpdateVersion(cur.release.versionName)
+            }
+        }
+        _updateState.value = UpdateUiState.Idle
+    }
+
+    fun refreshInstallPermissionState() {
+        val cur = _updateState.value
+        if (cur is UpdateUiState.ReadyToInstall) {
+            _updateState.value = cur.copy(needsInstallPermission = !appUpdater.canRequestPackageInstalls())
+        }
+    }
+
+    fun createInstallApkIntent(file: File): Intent = appUpdater.buildInstallApkIntent(file)
+
+    fun createUnknownSourcesIntent(): Intent = appUpdater.buildUnknownSourcesSettingsIntent()
+
+    // -------------------------------------------------------------------------
+    // Workspace & Document management
+    // -------------------------------------------------------------------------
+
+    fun selectWorkspace(workspaceId: String) {
+        viewModelScope.launch {
+            activeTurnJob?.cancel()
+            settingsRepo.setActiveWorkspace(workspaceId)
+            workspaceRepo.syncWorkspaceFiles(workspaceId)
+            _activeSessionId.value = null
+            _selectedDocIds.value = emptySet()
+            _showWorkspaceSheet.value = false
+        }
+    }
+
+    fun createWorkspace(name: String, description: String = "") {
+        viewModelScope.launch {
+            val ws = workspaceRepo.createWorkspace(name, description)
+            settingsRepo.setActiveWorkspace(ws.id)
+            _activeSessionId.value = null
+            _selectedDocIds.value = emptySet()
+            _showWorkspaceSheet.value = false
+            _statusToast.value = "Workspace \"${ws.name}\""
+        }
+    }
+
+    fun renameWorkspace(workspaceId: String, newName: String) {
+        viewModelScope.launch {
+            workspaceRepo.renameWorkspace(workspaceId, newName)
+        }
+    }
+
+    fun deleteWorkspace(workspaceId: String) {
+        viewModelScope.launch {
+            workspaceRepo.deleteWorkspace(workspaceId)
+            val remaining = workspaceRepo.ensureDefaultWorkspace()
+            if (settings.value.activeWorkspaceId == workspaceId) {
+                settingsRepo.setActiveWorkspace(remaining.id)
+                _activeSessionId.value = null
+            }
+        }
+    }
+
+    fun importFilesAndOpenNewChat(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+            val imported = workspaceRepo.importUris(ws.id, uris)
+            if (imported.isEmpty()) {
+                _statusToast.value = "Cannot read selected files"
+                return@launch
+            }
+            imported.take(3).forEach { doc ->
+                launch(Dispatchers.IO) { runCatching { ragRepo.ensureIndexed(doc) } }
+            }
+            openNewChatWithDocsInternal(ws, imported)
+        }
+    }
+
+    fun openNewChatWithSelectedDocs() {
+        val ids = _selectedDocIds.value.toList()
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+            val docs = workspaceRepo.getDocumentsByIds(ids)
+            if (docs.isEmpty()) return@launch
+            _selectedDocIds.value = emptySet()
+            openNewChatWithDocsInternal(ws, docs)
+        }
+    }
+
+    fun openNewChatWithSingleDoc(doc: DocumentEntity) {
+        viewModelScope.launch {
+            val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+            openNewChatWithDocsInternal(ws, listOf(doc))
+        }
+    }
+
+    fun toggleDocumentTemplate(doc: DocumentEntity) {
+        viewModelScope.launch {
+            workspaceRepo.setDocumentTemplate(doc, !doc.isTemplate)
+        }
+    }
+
+    private suspend fun openNewChatWithDocsInternal(ws: WorkspaceEntity, docs: List<DocumentEntity>) {
+        val curSettings = settings.value
+        val title = when (docs.size) {
+            1 -> docs.first().fileName.take(48)
+            else -> "${docs.size} files (${docs.first().fileName})".take(48)
+        }
+        val session = chatRepo.createSession(
+            workspaceId = ws.id,
+            title = title,
+            providerId = curSettings.activeProviderId,
+            modelId = curSettings.activeModelId,
+            attachedDocIds = docs.map { it.id },
+        )
+        _activeSessionId.value = session.id
+        _activeTab.value = MainTab.CHAT
+    }
+
+    fun attachUrisToCurrentChat(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+            val imported = workspaceRepo.importUris(ws.id, uris)
+            if (imported.isEmpty()) return@launch
+            imported.take(3).forEach { doc ->
+                launch(Dispatchers.IO) { runCatching { ragRepo.ensureIndexed(doc) } }
+            }
+            val existingSession = activeSession.value
+            if (existingSession == null) {
+                openNewChatWithDocsInternal(ws, imported)
+            } else {
+                val oldIds = chatRepo.decodeAttachedDocIds(existingSession.attachedDocIdsJson)
+                chatRepo.updateAttachedDocs(existingSession.id, oldIds + imported.map { it.id })
+            }
+        }
+    }
+
+    fun toggleAttachExistingDocToCurrentChat(docId: String) {
+        viewModelScope.launch {
+            val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+            val strings = appStringsFor(settings.value.appLanguage)
+            val cur = activeSession.value ?: chatRepo.createSession(
+                workspaceId = ws.id,
+                title = strings.newChat,
+                providerId = settings.value.activeProviderId,
+                modelId = settings.value.activeModelId,
+            ).also { _activeSessionId.value = it.id }
+
+            val currentIds = chatRepo.decodeAttachedDocIds(cur.attachedDocIdsJson).toMutableList()
+            if (docId in currentIds) currentIds.remove(docId) else currentIds.add(docId)
+            chatRepo.updateAttachedDocs(cur.id, currentIds)
+        }
+    }
+
+    fun renameDocument(doc: DocumentEntity, newName: String) {
+        viewModelScope.launch {
+            val ok = workspaceRepo.renameDocument(doc, newName)
+            if (!ok) _statusToast.value = "Invalid or duplicate filename"
+        }
+    }
+
+    fun deleteDocument(doc: DocumentEntity) {
+        viewModelScope.launch {
+            workspaceRepo.deleteDocument(doc)
+            _selectedDocIds.value = _selectedDocIds.value - doc.id
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Local Long-Term Memory CRUD
+    // -------------------------------------------------------------------------
+
+    fun saveManualMemory(scope: String, topic: String, content: String) {
+        if (content.isBlank()) return
+        viewModelScope.launch {
+            val wsId = activeWorkspace.value?.id ?: "default"
+            memoryRepo.saveMemory(scope = scope, workspaceId = wsId, topic = topic, content = content)
+        }
+    }
+
+    fun deleteMemory(id: String) {
+        viewModelScope.launch {
+            memoryRepo.deleteMemory(id)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Chat actions & mid-conversation model switching
+    // -------------------------------------------------------------------------
+
+    fun startNewChat() {
+        activeTurnJob?.cancel()
+        _activeSessionId.value = null
+        _activeTab.value = MainTab.CHAT
+    }
+
+    fun selectSession(sessionId: String) {
+        activeTurnJob?.cancel()
+        _activeSessionId.value = sessionId
+        _activeTab.value = MainTab.CHAT
+    }
+
+    fun deleteSession(sessionId: String) {
+        viewModelScope.launch {
+            if (_activeSessionId.value == sessionId) {
+                activeTurnJob?.cancel()
+                _activeSessionId.value = null
+            }
+            chatRepo.deleteSession(sessionId)
+        }
+    }
+
+    fun sendMessage(rawText: String) {
+        val text = rawText.trim()
+        if (text.isBlank()) return
+        if (activeTurnJob?.isActive == true || streamState.value.isRunning) {
+            enqueuePrompt(text)
+            return
+        }
+        launchChatTurn(text)
+    }
+
+    fun enqueuePrompt(rawText: String) {
+        val text = rawText.trim()
+        if (text.isBlank()) return
+        val wsId = activeWorkspace.value?.id ?: settings.value.activeWorkspaceId
+        val curSessionId = activeSession.value?.id
+        _messageQueue.value = _messageQueue.value + QueuedPrompt(
+            workspaceId = wsId,
+            sessionId = curSessionId,
+            text = text,
+        )
+        _statusToast.value = appStringsFor(settings.value.appLanguage).queuedToast
+    }
+
+    fun removeQueuedPrompt(id: String) {
+        _messageQueue.value = _messageQueue.value.filterNot { it.id == id }
+    }
+
+    fun clearMessageQueue() {
+        _messageQueue.value = emptyList()
+    }
+
+    fun promoteQueuedPrompt(id: String) {
+        val list = _messageQueue.value
+        val target = list.firstOrNull { it.id == id } ?: return
+        _messageQueue.value = listOf(target) + list.filterNot { it.id == id }
+    }
+
+    fun sendNextQueuedNow() {
+        if (activeTurnJob?.isActive == true || streamState.value.isRunning) return
+        val currentWsId = activeWorkspace.value?.id ?: settings.value.activeWorkspaceId
+        val next = _messageQueue.value.firstOrNull { it.workspaceId == currentWsId }
+            ?: _messageQueue.value.firstOrNull()
+            ?: return
+        _messageQueue.value = _messageQueue.value.filterNot { it.id == next.id }
+        launchChatTurn(next.text, targetSessionIdOverride = next.sessionId)
+    }
+
+    private fun launchChatTurn(text: String, targetSessionIdOverride: String? = null) {
+        stoppedByUser = false
+        activeTurnJob = viewModelScope.launch {
+            val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+            val curSettings = settings.value
+            val resolvedSession = when {
+                !targetSessionIdOverride.isNullOrBlank() ->
+                    sessions.value.firstOrNull { it.id == targetSessionIdOverride } ?: activeSession.value
+                else -> activeSession.value
+            } ?: chatRepo.createSession(
+                workspaceId = ws.id,
+                title = text.take(48),
+                providerId = curSettings.activeProviderId,
+                modelId = curSettings.activeModelId,
+            ).also { _activeSessionId.value = it.id }
+
+            val docIds = chatRepo.decodeAttachedDocIds(resolvedSession.attachedDocIdsJson)
+            val attached = workspaceRepo.getDocumentsByIds(docIds)
+            var finishedNormally = false
+            try {
+                agentEngine.runTurn(
+                    sessionId = resolvedSession.id,
+                    userText = text,
+                    workspace = ws,
+                    attachedDocs = attached,
+                )
+                finishedNormally = !stoppedByUser
+            } finally {
+                if (finishedNormally) {
+                    val activeWsId = activeWorkspace.value?.id ?: ws.id
+                    val nextQueued = _messageQueue.value.firstOrNull { it.workspaceId == activeWsId }
+                    if (nextQueued != null) {
+                        _messageQueue.value = _messageQueue.value.filterNot { it.id == nextQueued.id }
+                        launchChatTurn(nextQueued.text, targetSessionIdOverride = nextQueued.sessionId ?: resolvedSession.id)
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopGeneration() {
+        stoppedByUser = true
+        activeTurnJob?.cancel()
+        agentEngine.cancelImmediately()
+        _statusToast.value = appStringsFor(settings.value.appLanguage).stoppedGenerationToast
+    }
+
+    fun selectModel(providerId: String, modelId: String) {
+        viewModelScope.launch {
+            settingsRepo.setActiveModel(providerId, modelId)
+            activeSession.value?.let { session ->
+                chatRepo.updateSessionModel(session.id, providerId, modelId)
+            }
+            _showModelPicker.value = false
+            _statusToast.value = modelId
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Preview & Sharing
+    // -------------------------------------------------------------------------
+
+    fun openDocumentPreview(doc: DocumentEntity) {
+        _previewState.value = DocumentPreviewState(document = doc, isLoading = true)
+        viewModelScope.launch {
+            val file = workspaceRepo.resolveDocumentFile(doc)
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val wsDir = workspaceRepo.workspaceDir(doc.workspaceId)
+                    if (doc.extension.equals("pdf", true)) {
+                        val pages = PdfEngine.renderPreviewPages(file, maxPages = 10, targetWidthPx = 1080)
+                        val text = PdfEngine.readPages(app, file, 1, 5)
+                        DocumentPreviewState(doc, isLoading = false, textContent = text, pdfPages = pages)
+                    } else {
+                        val cliRes = cliExecutor.execute("office markdown \"${doc.fileName}\"", wsDir)
+                        val txt = if (cliRes.exitCode == 0) cliRes.stdout else cliRes.stderr
+                        DocumentPreviewState(doc, isLoading = false, textContent = txt)
+                    }
+                }.getOrElse {
+                    DocumentPreviewState(
+                        document = doc,
+                        isLoading = false,
+                        error = it.message ?: "Preview failed",
+                    )
+                }
+            }
+            _previewState.value = result
+        }
+    }
+
+    fun openFileByNameInActiveWorkspace(fileName: String) {
+        val doc = documents.value.firstOrNull { it.fileName.equals(fileName, ignoreCase = true) }
+        if (doc != null) {
+            openDocumentPreview(doc)
+        } else {
+            viewModelScope.launch {
+                val ws = activeWorkspace.value ?: return@launch
+                workspaceRepo.syncWorkspaceFiles(ws.id)
+                val synced = documents.value.firstOrNull { it.fileName.equals(fileName, ignoreCase = true) }
+                if (synced != null) openDocumentPreview(synced)
+                else _statusToast.value = fileName
+            }
+        }
+    }
+
+    fun closePreview() {
+        _previewState.value = null
+    }
+
+    fun createShareOrViewIntent(doc: DocumentEntity, isViewAction: Boolean): Intent? {
+        val file = workspaceRepo.resolveDocumentFile(doc)
+        if (!file.exists()) return null
+        val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
+        return if (isViewAction) {
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, doc.mimeType)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = doc.mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            Intent.createChooser(sendIntent, doc.fileName)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Settings mutations
+    // -------------------------------------------------------------------------
+
+    fun setDarkMode(enabled: Boolean) = viewModelScope.launch { settingsRepo.setDarkMode(enabled) }
+    fun setFontPreset(preset: FontScalePreset) = viewModelScope.launch { settingsRepo.setFontPreset(preset) }
+    fun setAppFontFamily(option: AppFontFamilyOption) = viewModelScope.launch { settingsRepo.setAppFontFamily(option) }
+    fun setAppFontScale(scale: Float) = viewModelScope.launch { settingsRepo.setAppFontScale(scale) }
+    fun setChatFontFamily(option: AppFontFamilyOption) = viewModelScope.launch { settingsRepo.setChatFontFamily(option) }
+    fun setChatFontScale(scale: Float) = viewModelScope.launch { settingsRepo.setChatFontScale(scale) }
+    fun setChatBackgroundPreset(preset: ChatBackgroundPreset) = viewModelScope.launch { settingsRepo.setChatBackgroundPreset(preset) }
+    fun setChatBackgroundOpacity(opacity: Float) = viewModelScope.launch { settingsRepo.setChatBackgroundOpacity(opacity) }
+    fun pickCustomChatBackground(uri: Uri) = viewModelScope.launch {
+        val ok = settingsRepo.saveCustomChatBackgroundUri(uri)
+        if (!ok) _statusToast.value = "Could not load selected image"
+    }
+    fun setAccentPreset(preset: AccentPreset) = viewModelScope.launch { settingsRepo.setAccentPreset(preset) }
+    fun setAutoFallback(enabled: Boolean) = viewModelScope.launch { settingsRepo.setAutoFallbackEnabled(enabled) }
+    fun setFallbackChain(chain: List<FallbackRule>) = viewModelScope.launch { settingsRepo.setFallbackChain(chain) }
+    fun setResponseLanguage(lang: String) = viewModelScope.launch { settingsRepo.setResponseLanguage(lang) }
+    fun setAppLanguage(langCode: String) = viewModelScope.launch { settingsRepo.setAppLanguage(langCode, syncResponseLanguage = true) }
+    fun setFastMode(enabled: Boolean) = viewModelScope.launch { settingsRepo.setFastModeEnabled(enabled) }
+
+    fun saveProviderCredentials(
+        openCodeZenKey: String,
+        geminiKey: String,
+        customBaseUrl: String,
+        customApiKey: String,
+        customModelId: String,
+    ) {
+        viewModelScope.launch {
+            settingsRepo.setProviderCredentials(
+                openCodeZenKey = openCodeZenKey,
+                geminiKey = geminiKey,
+                customBaseUrl = customBaseUrl,
+                customApiKey = customApiKey,
+                customModelId = customModelId,
+            )
+            _statusToast.value = "Saved"
+        }
+    }
+
+    fun wipeAllLocalData() {
+        viewModelScope.launch {
+            activeTurnJob?.cancel()
+            memoryRepo.clearAll()
+            workspaceRepo.wipeAllLocalData()
+            settingsRepo.clearAllSettings()
+            val def = workspaceRepo.ensureDefaultWorkspace()
+            settingsRepo.setActiveWorkspace(def.id)
+            _activeSessionId.value = null
+            _selectedDocIds.value = emptySet()
+            _showSettings.value = false
+        }
+    }
+}

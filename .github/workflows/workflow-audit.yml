@@ -1,0 +1,48 @@
+name: Workflow Lifecycle Audit
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - '.github/workflows/**'
+      - '.github/workflow-versions.json'
+      - 'scripts/ci/**'
+      - 'gradle/versioning.gradle.kts'
+  pull_request:
+    paths:
+      - '.github/workflows/**'
+      - '.github/workflow-versions.json'
+      - 'scripts/ci/**'
+      - 'gradle/versioning.gradle.kts'
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: 'Base Git ref or commit SHA to compare workflows against'
+        required: false
+        default: 'HEAD~1'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: workflow-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full Git history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate workflow YAML, permissions, concurrency & compatibility
+        run: python3 scripts/ci/workflow_guard.py --repo-root . validate
+
+      - name: Compare workflow changes & generate rollback guidance
+        run: |
+          BASE="${{ inputs.base_ref || github.event.pull_request.base.sha || github.event.before || 'HEAD~1' }}"
+          python3 scripts/ci/workflow_guard.py --repo-root . diff --base "$BASE" --head HEAD >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/ci/workflow_guard.py --repo-root . diff --base "$BASE" --head HEAD

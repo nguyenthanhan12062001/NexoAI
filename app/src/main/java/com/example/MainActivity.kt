@@ -1,39 +1,457 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.tooling.preview.Preview
-import com.example.ui.theme.MyApplicationTheme
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.db.DocumentEntity
+import com.example.ui.components.DiscoveryTarget
+import com.example.ui.components.FloatingPillNav
+import com.example.ui.components.ModelPickerSheet
+import com.example.ui.components.OnboardingAndDiscoveryOverlay
+import com.example.ui.components.WorkspaceSheet
+import com.example.ui.i18n.LocalAppStrings
+import com.example.ui.i18n.appStringsFor
+import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.DocumentPreviewDialog
+import com.example.ui.screens.DocumentsScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.theme.NexoTheme
+import com.example.ui.viewmodel.MainTab
+import com.example.ui.viewmodel.MainViewModel
+import com.example.ui.viewmodel.UpdateUiState
 
 class MainActivity : ComponentActivity() {
-  override fun onCreate(savedInstanceState: Bundle?) {
-    super.onCreate(savedInstanceState)
-    enableEdgeToEdge()
-    setContent {
-      MyApplicationTheme {
-        Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-          Greeting(name = "Android", modifier = Modifier.padding(innerPadding))
+    @OptIn(ExperimentalLayoutApi::class)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            val vm: MainViewModel = viewModel()
+            val settings by vm.settings.collectAsStateWithLifecycle()
+            val workspaces by vm.workspaces.collectAsStateWithLifecycle()
+            val activeWorkspace by vm.activeWorkspace.collectAsStateWithLifecycle()
+            val documents by vm.documents.collectAsStateWithLifecycle()
+            val filteredDocs by vm.filteredDocuments.collectAsStateWithLifecycle()
+            val docSearch by vm.docSearchQuery.collectAsStateWithLifecycle()
+            val docFilter by vm.docFilter.collectAsStateWithLifecycle()
+            val selectedDocIds by vm.selectedDocIds.collectAsStateWithLifecycle()
+            val memories by vm.memories.collectAsStateWithLifecycle()
+            val sessions by vm.sessions.collectAsStateWithLifecycle()
+            val activeSession by vm.activeSession.collectAsStateWithLifecycle()
+            val messages by vm.messages.collectAsStateWithLifecycle()
+            val attachedDocs by vm.attachedDocs.collectAsStateWithLifecycle()
+            val streamState by vm.streamState.collectAsStateWithLifecycle()
+            val activeTab by vm.activeTab.collectAsStateWithLifecycle()
+            val catalogModels by vm.catalogModels.collectAsStateWithLifecycle()
+            val isRefreshingCatalog by vm.isRefreshingCatalog.collectAsStateWithLifecycle()
+            val showSettings by vm.showSettings.collectAsStateWithLifecycle()
+            val showWorkspaceSheet by vm.showWorkspaceSheet.collectAsStateWithLifecycle()
+            val showModelPicker by vm.showModelPicker.collectAsStateWithLifecycle()
+            val previewState by vm.previewState.collectAsStateWithLifecycle()
+            val statusToast by vm.statusToast.collectAsStateWithLifecycle()
+            val updateState by vm.updateState.collectAsStateWithLifecycle()
+            val showOnboarding by vm.showOnboarding.collectAsStateWithLifecycle()
+            val messageQueue by vm.messageQueue.collectAsStateWithLifecycle()
+
+            var isChatDrawerOpen by remember { mutableStateOf(false) }
+            val isImeVisible = WindowInsets.isImeVisible
+            val targetBounds = remember { mutableStateMapOf<DiscoveryTarget, Rect>() }
+            val appStrings = remember(settings.appLanguage) { appStringsFor(settings.appLanguage) }
+
+            val unknownSourcesLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.StartActivityForResult(),
+            ) {
+                vm.refreshInstallPermissionState()
+            }
+
+            LaunchedEffect(statusToast) {
+                statusToast?.let {
+                    Toast.makeText(this@MainActivity, it, Toast.LENGTH_SHORT).show()
+                    vm.clearToast()
+                }
+            }
+
+            fun launchFileIntent(doc: DocumentEntity, isViewAction: Boolean) {
+                val intent = vm.createShareOrViewIntent(doc, isViewAction) ?: return
+                runCatching {
+                    startActivity(Intent.createChooser(intent, doc.fileName))
+                }.onFailure {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Cannot open ${doc.fileName}",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+
+            CompositionLocalProvider(LocalAppStrings provides appStrings) {
+                NexoTheme(
+                    darkTheme = settings.isDarkMode,
+                    accentPreset = settings.accentPreset,
+                    appFontFamily = settings.appFontFamily,
+                    appFontScale = settings.appFontScale,
+                    chatFontFamily = settings.chatFontFamily,
+                    chatFontScale = settings.chatFontScale,
+                ) {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        if (showSettings) {
+                            Scaffold(
+                                contentWindowInsets = WindowInsets.systemBars,
+                                modifier = Modifier.fillMaxSize(),
+                            ) { innerPadding ->
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(innerPadding),
+                                ) {
+                                    SettingsScreen(
+                                        settings = settings,
+                                        workspaceCount = workspaces.size,
+                                        documentCount = documents.size,
+                                        memories = memories,
+                                        isCheckingUpdate = updateState is UpdateUiState.Checking,
+                                        onBack = { vm.openSettings(false) },
+                                        onToggleDarkMode = vm::setDarkMode,
+                                        onSelectAppFontFamily = vm::setAppFontFamily,
+                                        onSelectAppFontScale = vm::setAppFontScale,
+                                        onSelectChatFontFamily = vm::setChatFontFamily,
+                                        onSelectChatFontScale = vm::setChatFontScale,
+                                        onSelectChatBackgroundPreset = vm::setChatBackgroundPreset,
+                                        onSetChatBackgroundOpacity = vm::setChatBackgroundOpacity,
+                                        onPickCustomChatBackground = vm::pickCustomChatBackground,
+                                        onSelectAccentPreset = vm::setAccentPreset,
+                                        onSelectAppLanguage = vm::setAppLanguage,
+                                        onOpenModelPicker = { vm.openModelPicker(true) },
+                                        onToggleFastMode = vm::setFastMode,
+                                        onToggleAutoFallback = vm::setAutoFallback,
+                                        onSelectResponseLanguage = vm::setResponseLanguage,
+                                        onSaveMemoryNote = vm::saveManualMemory,
+                                        onDeleteMemoryNote = vm::deleteMemory,
+                                        onOpenWorkspaceSheet = { vm.openWorkspaceSheet(true) },
+                                        onCheckUpdates = { vm.checkForUpdates(manual = true) },
+                                        onReplayOnboarding = vm::replayOnboarding,
+                                        onSaveProviderCredentials = vm::saveProviderCredentials,
+                                        onWipeAllData = vm::wipeAllLocalData,
+                                    )
+                                }
+                            }
+                        } else {
+                            val showBottomBar = !isImeVisible && !(activeTab == MainTab.CHAT && isChatDrawerOpen)
+                            Scaffold(
+                                bottomBar = {
+                                    AnimatedVisibility(
+                                        visible = showBottomBar,
+                                        enter = fadeIn() + slideInVertically { it },
+                                        exit = fadeOut() + slideOutVertically { it },
+                                    ) {
+                                        FloatingPillNav(
+                                            activeTab = activeTab,
+                                            docCount = documents.size,
+                                            onSelectTab = vm::selectTab,
+                                            onDocsTabPositioned = { rect ->
+                                                targetBounds[DiscoveryTarget.DOCS_TAB] = rect
+                                            },
+                                            modifier = Modifier.navigationBarsPadding(),
+                                        )
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                            ) { innerPadding ->
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(top = innerPadding.calculateTopPadding()),
+                                ) {
+                                    when (activeTab) {
+                                        MainTab.CHAT -> {
+                                            ChatScreen(
+                                                workspace = activeWorkspace,
+                                                sessions = sessions,
+                                                activeSession = activeSession,
+                                                messages = messages,
+                                                attachedDocs = attachedDocs,
+                                                activeModelId = activeSession?.modelId ?: settings.activeModelId,
+                                                isFastMode = settings.fastModeEnabled,
+                                                isImeVisible = isImeVisible,
+                                                streamState = streamState,
+                                                bottomNavInsetPadding = innerPadding,
+                                                chatBackgroundPreset = settings.chatBackgroundPreset,
+                                                chatBackgroundImagePath = settings.chatBackgroundImagePath,
+                                                chatBackgroundOpacity = settings.chatBackgroundOpacity,
+                                                queuedMessages = messageQueue.filter { it.workspaceId == activeWorkspace?.id },
+                                                onSelectSession = vm::selectSession,
+                                                onNewChat = vm::startNewChat,
+                                                onDeleteSession = vm::deleteSession,
+                                                onSendMessage = vm::sendMessage,
+                                                onStopGeneration = vm::stopGeneration,
+                                                onRemoveQueued = vm::removeQueuedPrompt,
+                                                onPromoteQueued = vm::promoteQueuedPrompt,
+                                                onClearQueue = vm::clearMessageQueue,
+                                                onSendNextQueuedNow = vm::sendNextQueuedNow,
+                                                onAttachUris = vm::attachUrisToCurrentChat,
+                                                onToggleAttachDoc = vm::toggleAttachExistingDocToCurrentChat,
+                                                onToggleFastMode = vm::setFastMode,
+                                                onOpenWorkspaceSheet = { vm.openWorkspaceSheet(true) },
+                                                onOpenModelPicker = { vm.openModelPicker(true) },
+                                                onOpenSettings = { vm.openSettings(true) },
+                                                onOpenFileByName = vm::openFileByNameInActiveWorkspace,
+                                                onOpenDocumentsTab = { vm.selectTab(MainTab.DOCUMENTS) },
+                                                onDrawerOpenChanged = { open -> isChatDrawerOpen = open },
+                                                onModelPillPositioned = { rect ->
+                                                    targetBounds[DiscoveryTarget.MODEL_PILL] = rect
+                                                },
+                                                onWorkspaceChipPositioned = { rect ->
+                                                    targetBounds[DiscoveryTarget.WORKSPACE_CHIP] = rect
+                                                },
+                                            )
+                                        }
+                                        MainTab.DOCUMENTS -> {
+                                            DocumentsScreen(
+                                                workspace = activeWorkspace,
+                                                documents = filteredDocs,
+                                                searchQuery = docSearch,
+                                                activeFilter = docFilter,
+                                                selectedDocIds = selectedDocIds,
+                                                bottomNavInsetPadding = innerPadding,
+                                                onSearchChange = vm::setDocSearchQuery,
+                                                onFilterChange = vm::setDocFilter,
+                                                onToggleSelectDoc = vm::toggleDocSelection,
+                                                onClearSelection = vm::clearDocSelection,
+                                                onImportMultipleAndNewChat = vm::importFilesAndOpenNewChat,
+                                                onOpenNewChatWithSelected = vm::openNewChatWithSelectedDocs,
+                                                onOpenNewChatWithSingle = vm::openNewChatWithSingleDoc,
+                                                onToggleTemplate = vm::toggleDocumentTemplate,
+                                                onPreviewDocument = vm::openDocumentPreview,
+                                                onShareDocument = { launchFileIntent(it, isViewAction = false) },
+                                                onOpenExternal = { launchFileIntent(it, isViewAction = true) },
+                                                onRenameDocument = vm::renameDocument,
+                                                onDeleteDocument = vm::deleteDocument,
+                                                onOpenWorkspaceSheet = { vm.openWorkspaceSheet(true) },
+                                                onOpenSettings = { vm.openSettings(true) },
+                                                onImportFabPositioned = { rect ->
+                                                    targetBounds[DiscoveryTarget.DOCS_IMPORT_FAB] = rect
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (showWorkspaceSheet) {
+                            WorkspaceSheet(
+                                workspaces = workspaces,
+                                activeWorkspaceId = activeWorkspace?.id,
+                                onSelectWorkspace = vm::selectWorkspace,
+                                onCreateWorkspace = vm::createWorkspace,
+                                onRenameWorkspace = vm::renameWorkspace,
+                                onDeleteWorkspace = vm::deleteWorkspace,
+                                onDismiss = { vm.openWorkspaceSheet(false) },
+                            )
+                        }
+
+                        if (showModelPicker) {
+                            ModelPickerSheet(
+                                models = catalogModels,
+                                activeProviderId = activeSession?.providerId ?: settings.activeProviderId,
+                                activeModelId = activeSession?.modelId ?: settings.activeModelId,
+                                autoFallbackEnabled = settings.autoFallbackEnabled,
+                                isRefreshing = isRefreshingCatalog,
+                                onSelectModel = vm::selectModel,
+                                onToggleAutoFallback = vm::setAutoFallback,
+                                onRefreshCatalog = { vm.refreshModels(force = true) },
+                                onDismiss = { vm.openModelPicker(false) },
+                            )
+                        }
+
+                        previewState?.let { preview ->
+                            DocumentPreviewDialog(
+                                state = preview,
+                                onDismiss = vm::closePreview,
+                                onOpenExternal = { launchFileIntent(preview.document, isViewAction = true) },
+                                onShare = { launchFileIntent(preview.document, isViewAction = false) },
+                            )
+                        }
+
+                        // Stable GitHub APK Update Dialog
+                        when (val u = updateState) {
+                            is UpdateUiState.Available -> {
+                                AlertDialog(
+                                    onDismissRequest = vm::dismissUpdateDialog,
+                                    title = { Text(appStrings.updateAvailableTitle(u.release.versionName)) },
+                                    text = {
+                                        Column(
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.verticalScroll(rememberScrollState()),
+                                        ) {
+                                            if (u.release.title.isNotBlank()) {
+                                                Text(
+                                                    text = u.release.title,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                )
+                                            }
+                                            if (u.release.releaseNotes.isNotBlank()) {
+                                                Text(
+                                                    text = u.release.releaseNotes.take(1500),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    confirmButton = {
+                                        Button(onClick = vm::startUpdateDownload) {
+                                            Text(appStrings.updateDownloadInstall)
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = vm::dismissUpdateDialog) {
+                                            Text(appStrings.updateLater)
+                                        }
+                                    },
+                                )
+                            }
+                            is UpdateUiState.Downloading -> {
+                                AlertDialog(
+                                    onDismissRequest = {},
+                                    title = { Text(appStrings.updateAvailableTitle(u.release.versionName)) },
+                                    text = {
+                                        Column(modifier = Modifier.fillMaxWidth()) {
+                                            Text(appStrings.updateDownloading(u.percent))
+                                            Spacer(Modifier.height(10.dp))
+                                            LinearProgressIndicator(
+                                                progress = { (u.percent / 100f).coerceIn(0f, 1f) },
+                                                modifier = Modifier.fillMaxWidth(),
+                                            )
+                                        }
+                                    },
+                                    confirmButton = {},
+                                    dismissButton = {
+                                        TextButton(onClick = vm::dismissUpdateDialog) {
+                                            Text(appStrings.cancelLabel)
+                                        }
+                                    },
+                                )
+                            }
+                            is UpdateUiState.ReadyToInstall -> {
+                                AlertDialog(
+                                    onDismissRequest = vm::dismissUpdateDialog,
+                                    title = { Text(appStrings.updateAvailableTitle(u.release.versionName)) },
+                                    text = {
+                                        Text(
+                                            text = if (u.needsInstallPermission) {
+                                                appStrings.updatePermissionNeeded
+                                            } else {
+                                                u.apkFile.name
+                                            },
+                                        )
+                                    },
+                                    confirmButton = {
+                                        Button(
+                                            onClick = {
+                                                if (u.needsInstallPermission) {
+                                                    unknownSourcesLauncher.launch(vm.createUnknownSourcesIntent())
+                                                } else {
+                                                    runCatching {
+                                                        startActivity(vm.createInstallApkIntent(u.apkFile))
+                                                    }
+                                                }
+                                            },
+                                        ) {
+                                            Text(
+                                                if (u.needsInstallPermission) appStrings.updateOpenSettings
+                                                else appStrings.updateInstallNow,
+                                            )
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(onClick = vm::dismissUpdateDialog) {
+                                            Text(appStrings.updateLater)
+                                        }
+                                    },
+                                )
+                            }
+                            is UpdateUiState.Error -> {
+                                AlertDialog(
+                                    onDismissRequest = vm::dismissUpdateDialog,
+                                    title = { Text(appStrings.checkUpdateTitle) },
+                                    text = { Text(u.message) },
+                                    confirmButton = {
+                                        TextButton(onClick = vm::dismissUpdateDialog) {
+                                            Text(appStrings.closeLabel)
+                                        }
+                                    },
+                                )
+                            }
+                            else -> {}
+                        }
+
+                        // First-Launch Onboarding + Live Feature Discovery
+                        if (showOnboarding && !showSettings) {
+                            OnboardingAndDiscoveryOverlay(
+                                currentLangCode = settings.appLanguage,
+                                targetBounds = targetBounds,
+                                onSelectLanguage = vm::setAppLanguage,
+                                onPrepareTargetTab = { target ->
+                                    when (target) {
+                                        DiscoveryTarget.MODEL_PILL,
+                                        DiscoveryTarget.WORKSPACE_CHIP,
+                                        DiscoveryTarget.DOCS_TAB -> vm.selectTab(MainTab.CHAT)
+                                        DiscoveryTarget.DOCS_IMPORT_FAB -> vm.selectTab(MainTab.DOCUMENTS)
+                                    }
+                                },
+                                onFinish = {
+                                    vm.selectTab(MainTab.CHAT)
+                                    vm.completeOnboarding()
+                                },
+                            )
+                        }
+                    }
+                }
+            }
         }
-      }
     }
-  }
-}
-
-@Composable
-fun Greeting(name: String, modifier: Modifier = Modifier) {
-  Text(text = "Hello $name!", modifier = modifier)
-}
-
-@Preview(showBackground = true)
-@Composable
-fun GreetingPreview() {
-  MyApplicationTheme { Greeting("Android") }
 }

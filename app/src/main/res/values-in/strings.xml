@@ -1,0 +1,20 @@
+<resources>
+    <string name="app_name">NexoAI</string>
+    <string name="tab_chat">Obrolan</string>
+    <string name="tab_documents">Dokumen</string>
+    <string name="action_settings">Pengaturan</string>
+    <string name="action_history">Riwayat Obrolan</string>
+    <string name="action_back">Kembali</string>
+    <string name="action_send">Kirim pesan</string>
+    <string name="action_stop">Hentikan respons</string>
+    <string name="action_attach">Lampirkan file</string>
+    <string name="action_import_files">Impor dokumen</string>
+    <string name="action_new_chat">Obrolan baru</string>
+    <string name="action_new_workspace">Buat Workspace baru</string>
+    <string name="chat_greeting_title">Halo!</string>
+    <string name="chat_greeting_subtitle">Saya NexoAI, asisten AI serbaguna untuk pekerjaan dan pengelolaan dokumen kantor Anda.</string>
+    <string name="chat_input_placeholder">Ketik pesan Anda...</string>
+    <string name="docs_search_placeholder">Cari dokumen...</string>
+    <string name="docs_banner_title">Asisten Cerdas</string>
+    <string name="docs_banner_subtitle">Pilih 1 atau beberapa dokumen untuk dirangkum, dianalisis, dan langsung buka obrolan baru</string>
+</resources>

@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "NexoAI",
+  "description": "Trợ lý AI Chat đa năng & xử lý tài liệu văn phòng với Office CLI",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

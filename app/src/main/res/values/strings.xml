@@ -1,3 +1,20 @@
 <resources>
-    <string name="app_name">My Application</string>
+    <string name="app_name">NexoAI</string>
+    <string name="tab_chat">Chat</string>
+    <string name="tab_documents">Tài liệu</string>
+    <string name="action_settings">Cài đặt</string>
+    <string name="action_history">Lịch sử chat</string>
+    <string name="action_back">Quay lại</string>
+    <string name="action_send">Gửi tin nhắn</string>
+    <string name="action_stop">Dừng phản hồi</string>
+    <string name="action_attach">Đính kèm tài liệu</string>
+    <string name="action_import_files">Nhập tài liệu</string>
+    <string name="action_new_chat">Đoạn chat mới</string>
+    <string name="action_new_workspace">Tạo Workspace mới</string>
+    <string name="chat_greeting_title">Chào bạn!</string>
+    <string name="chat_greeting_subtitle">Tôi là NexoAI, trợ lý AI đa năng cho công việc và xử lý tài liệu văn phòng của bạn.</string>
+    <string name="chat_input_placeholder">Nhập tin nhắn của bạn...</string>
+    <string name="docs_search_placeholder">Tìm kiếm tài liệu...</string>
+    <string name="docs_banner_title">Trợ lý thông minh</string>
+    <string name="docs_banner_subtitle">Chọn 1 hoặc nhiều tài liệu để tóm tắt, phân tích và mở đoạn chat mới ngay</string>
 </resources>

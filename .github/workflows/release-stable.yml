@@ -1,0 +1,104 @@
+name: Release Stable
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      confirm_stable:
+        description: 'Type RELEASE_STABLE to publish Stable release'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nexoai-release-stable
+  cancel-in-progress: false
+
+jobs:
+  validate-release:
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.check.outputs.release_tag }}
+      release_notes: ${{ steps.check.outputs.release_notes }}
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify manual confirmation & Stable tag uniqueness
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.confirm_stable }}" != "RELEASE_STABLE" ]; then
+            echo "::error::Confirmation must equal RELEASE_STABLE"
+            exit 1
+          fi
+          META=$(python3 scripts/ci/version_guard.py --repo-root . --print-channel stable)
+          TAG=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["tag"])' "$META")
+          NOTES=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["releaseNotes"])' "$META")
+          VNAME=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["versionName"])' "$META")
+          VCODE=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["versionCode"])' "$META")
+
+          if [ "${{ github.ref_type }}" = "tag" ] && [ "${{ github.ref_name }}" != "$TAG" ]; then
+            echo "::error::Git tag '${{ github.ref_name }}' does not match version.json stable.tag '$TAG'"
+            exit 1
+          fi
+
+          python3 scripts/ci/version_guard.py --repo-root . --strict-git $( [ "${{ github.ref_type }}" = "tag" ] && echo "--verify-tag $TAG" )
+          python3 scripts/ci/workflow_guard.py --repo-root . validate
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::GitHub Release '$TAG' already exists! Duplicate releases are blocked."
+            exit 1
+          fi
+
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          {
+            echo "release_notes<<EOF"
+            echo "## NexoAI Stable $TAG (versionCode: $VCODE)"
+            echo ""
+            echo "$NOTES"
+            echo ""
+            echo "_Commit: ${{ github.sha }}_"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate-release
+    uses: ./.github/workflows/reusable-android-build.yml
+    with:
+      channel: stable
+      build_type: release
+      strict_git: true
+      verify_tag: ${{ github.ref_type == 'tag' && needs.validate-release.outputs.release_tag || '' }}
+    secrets:
+      RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+      RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+      RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+      RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+
+  publish:
+    needs: [validate-release, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download signed APK and provenance
+        uses: actions/download-artifact@v4
+        with:
+          name: nexoai-stable-v${{ needs.build.outputs.version_name }}
+          path: dist
+
+      - name: Publish Stable Latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.validate-release.outputs.release_tag }}"
+          gh release create "$TAG" dist/* \
+            --title "NexoAI $TAG" \
+            --notes "${{ needs.validate-release.outputs.release_notes }}" \
+            --latest
