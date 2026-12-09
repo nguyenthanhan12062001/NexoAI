@@ -29,6 +29,9 @@ class WorkspaceRepository(
     fun workspaceDir(workspaceId: String): File =
         File(rootDir, workspaceId).apply { mkdirs() }
 
+    fun effectiveWorkspacePath(ws: WorkspaceEntity): String =
+        ws.folderPath.ifBlank { workspaceDir(ws.id).absolutePath }
+
     fun resolveDocumentFile(doc: DocumentEntity): File =
         File(workspaceDir(doc.workspaceId), doc.relativePath)
 
@@ -110,6 +113,14 @@ class WorkspaceRepository(
         withContext(Dispatchers.IO) {
             val dir = workspaceDir(workspaceId)
             val imported = mutableListOf<DocumentEntity>()
+            val formattedPath = formatTreeUriPath(treeUri)
+            runCatching {
+                workspaceDao.updateFolderLocation(
+                    id = workspaceId,
+                    folderPath = formattedPath,
+                    folderTreeUri = treeUri.toString(),
+                )
+            }
             val rootDocId = runCatching { android.provider.DocumentsContract.getTreeDocumentId(treeUri) }
                 .getOrElse {
                     runCatching { android.provider.DocumentsContract.getDocumentId(treeUri) }.getOrNull()
@@ -300,6 +311,38 @@ class WorkspaceRepository(
     }
 
     companion object {
+        fun formatTreeUriPath(treeUri: Uri): String {
+            val rawDocId = runCatching { android.provider.DocumentsContract.getTreeDocumentId(treeUri) }
+                .getOrElse {
+                    runCatching { android.provider.DocumentsContract.getDocumentId(treeUri) }.getOrNull()
+                }
+            if (!rawDocId.isNullOrBlank()) {
+                return when {
+                    rawDocId.startsWith("raw:") -> rawDocId.removePrefix("raw:")
+                    rawDocId.startsWith("primary:") -> {
+                        val rel = rawDocId.removePrefix("primary:").trimStart('/')
+                        if (rel.isEmpty()) "/storage/emulated/0" else "/storage/emulated/0/$rel"
+                    }
+                    rawDocId.startsWith("home:") -> {
+                        val rel = rawDocId.removePrefix("home:").trimStart('/')
+                        if (rel.isEmpty()) "/storage/emulated/0/Documents" else "/storage/emulated/0/Documents/$rel"
+                    }
+                    ':' in rawDocId -> {
+                        val volume = rawDocId.substringBefore(':').trim()
+                        val rel = rawDocId.substringAfter(':').trimStart('/')
+                        when {
+                            volume.isEmpty() -> "/$rel"
+                            rel.isEmpty() -> "/storage/$volume"
+                            else -> "/storage/$volume/$rel"
+                        }
+                    }
+                    else -> rawDocId
+                }
+            }
+            val decoded = Uri.decode(treeUri.lastPathSegment ?: treeUri.path ?: treeUri.toString())
+            return decoded.ifBlank { treeUri.toString() }
+        }
+
         fun guessMimeFromName(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
             "pdf" -> "application/pdf"
             "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"

@@ -23,6 +23,14 @@ interface WorkspaceDao {
     @Query("UPDATE workspaces SET name = :name, updatedAt = :updatedAt WHERE id = :id")
     suspend fun rename(id: String, name: String, updatedAt: Long = System.currentTimeMillis())
 
+    @Query("UPDATE workspaces SET folderPath = :folderPath, folderTreeUri = :folderTreeUri, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateFolderLocation(
+        id: String,
+        folderPath: String,
+        folderTreeUri: String,
+        updatedAt: Long = System.currentTimeMillis(),
+    )
+
     @Query("UPDATE workspaces SET updatedAt = :updatedAt WHERE id = :id")
     suspend fun touch(id: String, updatedAt: Long = System.currentTimeMillis())
 

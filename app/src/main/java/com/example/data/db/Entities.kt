@@ -10,6 +10,8 @@ data class WorkspaceEntity(
     @PrimaryKey val id: String,
     val name: String,
     val description: String = "",
+    val folderPath: String = "",
+    val folderTreeUri: String = "",
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
 )

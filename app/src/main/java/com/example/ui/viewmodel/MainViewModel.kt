@@ -19,6 +19,7 @@ import com.example.data.ChatBackgroundPreset
 import com.example.data.FallbackRule
 import com.example.data.FontScalePreset
 import com.example.data.ImportedExtensionResult
+import com.example.data.WorkspaceRepository
 import com.example.data.db.ChatMessageEntity
 import com.example.data.db.ChatSessionEntity
 import com.example.data.db.DocumentEntity
@@ -546,6 +547,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Workspace & Document management
     // -------------------------------------------------------------------------
 
+    fun resolveWorkspacePath(workspace: WorkspaceEntity?): String =
+        workspace?.let { workspaceRepo.effectiveWorkspacePath(it) }.orEmpty()
+
     fun selectWorkspace(workspaceId: String) {
         viewModelScope.launch {
             activeTurnJob?.cancel()
@@ -555,6 +559,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _activeSessionId.value = null
             _selectedDocIds.value = emptySet()
             _showWorkspaceSheet.value = false
+            val ws = workspaces.value.firstOrNull { it.id == workspaceId }
+            if (ws != null) {
+                _statusToast.value = "Workspace \"${ws.name}\": ${workspaceRepo.effectiveWorkspacePath(ws)}"
+            }
         }
     }
 
@@ -565,7 +573,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _activeSessionId.value = null
             _selectedDocIds.value = emptySet()
             _showWorkspaceSheet.value = false
-            _statusToast.value = "Workspace \"${ws.name}\""
+            _statusToast.value = "Workspace \"${ws.name}\": ${workspaceRepo.effectiveWorkspacePath(ws)}"
         }
     }
 
@@ -604,13 +612,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+                val formattedPath = WorkspaceRepository.formatTreeUriPath(treeUri)
                 val imported = workspaceRepo.importDirectoryTree(ws.id, treeUri)
                 if (imported.isEmpty()) {
-                    _statusToast.value = "Không tìm thấy file hợp lệ trong thư mục"
+                    _statusToast.value = "Đã chọn thư mục: $formattedPath (chưa có tệp hợp lệ)"
                     return@launch
                 }
                 launch(Dispatchers.IO) { runCatching { ragRepo.prewarmWorkspace(imported) } }
-                _statusToast.value = "Đã nhập ${imported.size} tệp từ thư mục workspace"
+                _statusToast.value = "Đã chọn thư mục: $formattedPath (${imported.size} tệp)"
             } catch (t: Throwable) {
                 _statusToast.value = t.message ?: "Không thể đọc thư mục đã chọn"
             }

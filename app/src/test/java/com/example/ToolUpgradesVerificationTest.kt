@@ -537,6 +537,24 @@ class ToolUpgradesVerificationTest {
             assertTrue("Expected root_note.txt in $names", "root_note.txt" in names)
             assertTrue("Expected sub_report.md in $names", "sub_report.md" in names)
             assertEquals("text/plain", imported.first { it.fileName == "root_note.txt" }.mimeType)
+
+            val updatedWs = db.workspaceDao().getById(ws.id)
+            assertNotNull(updatedWs)
+            assertEquals("/storage/emulated/0/Docs", updatedWs!!.folderPath)
+            assertEquals(treeUri.toString(), updatedWs.folderTreeUri)
+            assertEquals("/storage/emulated/0/Docs", wsRepo.effectiveWorkspacePath(updatedWs))
+            assertEquals(
+                "/storage/emulated/0/Documents/Reports",
+                WorkspaceRepository.formatTreeUriPath(
+                    DocumentsContract.buildTreeDocumentUri(authority, "home:Reports"),
+                ),
+            )
+            assertEquals(
+                "/storage/1234-5678/Archive",
+                WorkspaceRepository.formatTreeUriPath(
+                    DocumentsContract.buildTreeDocumentUri(authority, "1234-5678:Archive"),
+                ),
+            )
         } finally {
             db.close()
         }

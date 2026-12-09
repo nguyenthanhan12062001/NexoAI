@@ -79,6 +79,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -154,6 +155,7 @@ private fun DocTimeBucket.label(strings: AppStrings): String = when (this) {
 @Composable
 fun DocumentsScreen(
     workspace: WorkspaceEntity?,
+    activeWorkspacePath: String = "",
     documents: List<DocumentEntity>,
     hasAnyDocsInWorkspace: Boolean = documents.isNotEmpty(),
     searchQuery: String,
@@ -288,6 +290,45 @@ fun DocumentsScreen(
                         imageVector = Icons.Outlined.Settings,
                         contentDescription = strings.settingsTitle,
                         tint = colors.textSecondary,
+                    )
+                }
+            }
+
+            if (activeWorkspacePath.isNotBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 8.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.surfaceElevated)
+                        .border(1.dp, colors.border, RoundedCornerShape(12.dp))
+                        .clickable(onClick = onOpenWorkspaceSheet)
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                        .testTag("docs_workspace_path_bar"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        tint = colors.accentSecondary,
+                        modifier = Modifier.size(15.dp),
+                    )
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        text = activeWorkspacePath,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = null,
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(16.dp),
                     )
                 }
             }

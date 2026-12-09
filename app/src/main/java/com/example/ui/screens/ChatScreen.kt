@@ -124,6 +124,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -166,6 +167,7 @@ import java.io.File
 @Composable
 fun ChatScreen(
     workspace: WorkspaceEntity?,
+    activeWorkspacePath: String = "",
     sessions: List<ChatSessionEntity>,
     activeSession: ChatSessionEntity?,
     messages: List<ChatMessageEntity>,
@@ -391,6 +393,15 @@ fun ChatScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (activeWorkspacePath.isNotBlank()) {
+                                Text(
+                                    text = activeWorkspacePath,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = colors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         Icon(
                             imageVector = Icons.Rounded.KeyboardArrowDown,
@@ -593,10 +604,18 @@ fun ChatScreen(
                         modifier = Modifier.size(14.dp),
                     )
                     Spacer(Modifier.width(5.dp))
+                    val chipText = if (workspace != null && workspace.folderPath.isNotBlank()) {
+                        "${workspace.name} • ${workspace.folderPath}"
+                    } else {
+                        workspace?.name ?: strings.workspaceLabel
+                    }
                     Text(
-                        text = workspace?.name ?: strings.workspaceLabel,
+                        text = chipText,
                         style = MaterialTheme.typography.labelMedium,
                         color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 220.dp),
                     )
                 }
 

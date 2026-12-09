@@ -283,6 +283,7 @@ class MainActivity : ComponentActivity() {
                                         MainTab.CHAT -> {
                                             ChatScreen(
                                                 workspace = activeWorkspace,
+                                                activeWorkspacePath = vm.resolveWorkspacePath(activeWorkspace),
                                                 sessions = sessions,
                                                 activeSession = activeSession,
                                                 messages = messages,
@@ -339,6 +340,7 @@ class MainActivity : ComponentActivity() {
                                         MainTab.DOCUMENTS -> {
                                             DocumentsScreen(
                                                 workspace = activeWorkspace,
+                                                activeWorkspacePath = vm.resolveWorkspacePath(activeWorkspace),
                                                 documents = filteredDocs,
                                                 hasAnyDocsInWorkspace = documents.isNotEmpty(),
                                                 searchQuery = docSearch,
@@ -387,6 +389,7 @@ class MainActivity : ComponentActivity() {
                             WorkspaceSheet(
                                 workspaces = workspaces,
                                 activeWorkspaceId = activeWorkspace?.id,
+                                resolveWorkspacePath = vm::resolveWorkspacePath,
                                 onSelectWorkspace = vm::selectWorkspace,
                                 onCreateWorkspace = vm::createWorkspace,
                                 onRenameWorkspace = vm::renameWorkspace,
