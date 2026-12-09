@@ -71,7 +71,7 @@ object KotlinOoxmlEngine {
         return out.toByteArray()
     }
 
-    private fun xmlEscape(text: String): String = text
+    private fun xmlEscape(text: String): String = DocxProEngine.sanitizeXmlChars(text)
         .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
@@ -245,7 +245,7 @@ object KotlinOoxmlEngine {
         val r = doc.createElementNS(ns, "w:r")
         val t = doc.createElementNS(ns, "w:t")
         t.setAttribute("xml:space", "preserve")
-        t.textContent = text
+        t.textContent = DocxProEngine.sanitizeXmlChars(text)
         r.appendChild(t)
         p.appendChild(r)
 

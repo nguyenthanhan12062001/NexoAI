@@ -72,11 +72,15 @@ fun MarkdownText(
     modifier: Modifier = Modifier,
     fontFamilyOverride: FontFamily? = null,
     fontScaleOverride: Float? = null,
+    enableSelection: Boolean = true,
     onCitationClick: ((String) -> Unit)? = null,
 ) {
-    val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
-    val citations = remember(markdown) {
-        CITATION_REGEX.findAll(markdown).map { it.groupValues[1].trim() }.distinct().toList()
+    val blocks = remember(markdown) {
+        runCatching { parseMarkdownBlocks(markdown) }.getOrElse { listOf(MdBlock.Paragraph(markdown)) }
+    }
+    val citations = remember(markdown, onCitationClick != null) {
+        if (onCitationClick == null) emptyList()
+        else CITATION_REGEX.findAll(markdown).map { it.groupValues[1].trim() }.distinct().toList()
     }
     val colors = LocalNexoColors.current
     val chatTypo = LocalChatTypography.current
@@ -86,8 +90,8 @@ fun MarkdownText(
 
     fun scaledSp(base: Float) = (base * scale).sp
 
-    SelectionContainer(modifier = modifier) {
-        Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+    val content: @Composable (Modifier) -> Unit = { colModifier ->
+        Column(modifier = colModifier, verticalArrangement = Arrangement.spacedBy(9.dp)) {
             blocks.forEach { block ->
                 when (block) {
                     is MdBlock.Heading -> {
@@ -327,6 +331,14 @@ fun MarkdownText(
                 }
             }
         }
+    }
+
+    if (enableSelection) {
+        SelectionContainer(modifier = modifier) {
+            content(Modifier)
+        }
+    } else {
+        content(modifier)
     }
 }
 

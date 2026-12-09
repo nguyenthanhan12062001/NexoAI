@@ -55,6 +55,9 @@ import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
@@ -250,8 +253,9 @@ class AgentEngine(
                 extractVisionAttachments(attachedDocs)
             }
 
-            val maxSteps = if (settings.fastModeEnabled) 6 else 10
+            val maxSteps = if (settings.fastModeEnabled) 8 else 14
             var step = 0
+            var producedFinalAnswer = false
             val accumulatedSteps = mutableListOf<ToolStepProgress>()
 
             while (step < maxSteps) {
@@ -330,6 +334,9 @@ class AgentEngine(
                 var completed: StreamEvent.Completed? = null
                 val contentAcc = StringBuilder().also { activeContentAcc = it }
                 val thinkingAcc = StringBuilder().also { activeThinkingAcc = it }
+                var lastUiEmitMs = 0L
+                var lastEmittedContentLen = 0
+                var lastEmittedThinkingLen = 0
 
                 fallbackManager.streamWithFailover(
                     primaryProviderId = currentRouteProvider,
@@ -343,6 +350,11 @@ class AgentEngine(
                         is FailoverStreamEvent.RouteSelected -> {
                             currentRouteProvider = ev.attempt.providerId
                             currentRouteModel = ev.attempt.modelId
+                            contentAcc.setLength(0)
+                            thinkingAcc.setLength(0)
+                            lastUiEmitMs = 0L
+                            lastEmittedContentLen = 0
+                            lastEmittedThinkingLen = 0
                             if (currentRouteProvider != session.providerId || currentRouteModel != session.modelId) {
                                 chatRepository.updateSessionModel(sessionId, currentRouteProvider, currentRouteModel)
                                 settingsRepository.setActiveModel(currentRouteProvider, currentRouteModel)
@@ -356,23 +368,35 @@ class AgentEngine(
                                 activeProviderId = currentRouteProvider,
                                 activeModelId = currentRouteModel,
                                 failoverBanner = banner,
+                                liveContent = "",
+                                liveThinking = "",
                             )
                         }
                         is FailoverStreamEvent.Inner -> when (val inner = ev.event) {
                             is StreamEvent.ThinkingDelta -> {
                                 thinkingAcc.append(inner.text)
-                                _streamState.value = _streamState.value.copy(liveThinking = thinkingAcc.toString())
+                                val now = System.currentTimeMillis()
+                                if (now - lastUiEmitMs >= 90L || thinkingAcc.length - lastEmittedThinkingLen >= 120) {
+                                    lastUiEmitMs = now
+                                    lastEmittedThinkingLen = thinkingAcc.length
+                                    _streamState.value = _streamState.value.copy(liveThinking = thinkingAcc.toString())
+                                }
                             }
                             is StreamEvent.ContentDelta -> {
                                 contentAcc.append(inner.text)
-                                _streamState.value = _streamState.value.copy(liveContent = contentAcc.toString())
+                                val now = System.currentTimeMillis()
+                                if (now - lastUiEmitMs >= 90L || contentAcc.length - lastEmittedContentLen >= 100) {
+                                    lastUiEmitMs = now
+                                    lastEmittedContentLen = contentAcc.length
+                                    _streamState.value = _streamState.value.copy(liveContent = contentAcc.toString())
+                                }
                             }
                             is StreamEvent.Completed -> completed = inner
                         }
                     }
                 }
 
-                val result = completed ?: StreamEvent.Completed(
+                var result = completed ?: StreamEvent.Completed(
                     content = contentAcc.toString(),
                     thinking = thinkingAcc.toString().takeIf { it.isNotBlank() },
                     toolCalls = emptyList(),
@@ -381,10 +405,71 @@ class AgentEngine(
                     highestCachedTokens = result.cachedTokens
                 }
 
-                val effectiveToolCalls = if (result.toolCalls.isNotEmpty()) {
+                var effectiveToolCalls = if (result.toolCalls.isNotEmpty()) {
                     result.toolCalls
                 } else {
                     extractInlineOfficeCliCall(result.content)?.let { listOf(it) } ?: emptyList()
+                }
+
+                // Auto-continue up to 2 times if response stopped mid-sentence due to output token limit
+                var continuations = 0
+                while (
+                    effectiveToolCalls.isEmpty() &&
+                    isLengthFinishReason(result.finishReason) &&
+                    result.content.isNotBlank() &&
+                    continuations < 2
+                ) {
+                    continuations++
+                    coroutineContext.ensureActive()
+                    val contMsgs = preparedMsgs + listOf(
+                        LlmMessage(role = "assistant", content = result.content),
+                        LlmMessage(
+                            role = "user",
+                            content = "Hãy viết tiếp ngay từ chỗ đang dừng dở, giữ nguyên định dạng và không lặp lại nội dung đã viết.",
+                        ),
+                    )
+                    var contCompleted: StreamEvent.Completed? = null
+                    val contAcc = StringBuilder()
+                    var contLastEmit = 0L
+                    var contLastLen = 0
+                    val baseContent = result.content
+                    val baseThinking = result.thinking.orEmpty()
+                    runCatching {
+                        fallbackManager.streamWithFailover(
+                            primaryProviderId = currentRouteProvider,
+                            primaryModelId = currentRouteModel,
+                            messages = contMsgs,
+                            settings = settings,
+                            sessionId = "${sessionId}_cont_$continuations",
+                            includeTools = false,
+                        ).collect { ev ->
+                            if (ev is FailoverStreamEvent.Inner) {
+                                when (val inner = ev.event) {
+                                    is StreamEvent.ContentDelta -> {
+                                        contAcc.append(inner.text)
+                                        contentAcc.append(inner.text)
+                                        val now = System.currentTimeMillis()
+                                        if (now - contLastEmit >= 90L || contAcc.length - contLastLen >= 100) {
+                                            contLastEmit = now
+                                            contLastLen = contAcc.length
+                                            _streamState.value = _streamState.value.copy(
+                                                liveContent = baseContent + contAcc.toString(),
+                                            )
+                                        }
+                                    }
+                                    is StreamEvent.Completed -> contCompleted = inner
+                                    is StreamEvent.ThinkingDelta -> Unit
+                                }
+                            }
+                        }
+                    }
+                    val appendedText = contCompleted?.content?.ifBlank { contAcc.toString() } ?: contAcc.toString()
+                    if (appendedText.isBlank()) break
+                    result = result.copy(
+                        content = baseContent + appendedText,
+                        thinking = baseThinking.takeIf { it.isNotBlank() },
+                        finishReason = contCompleted?.finishReason,
+                    )
                 }
 
                 val assistantMsg = ChatMessageEntity(
@@ -410,6 +495,7 @@ class AgentEngine(
                 )
 
                 if (effectiveToolCalls.isEmpty()) {
+                    producedFinalAnswer = true
                     withContext(Dispatchers.IO) {
                         runCatching {
                             val recent = chatRepository.getMessages(sessionId)
@@ -581,6 +667,74 @@ class AgentEngine(
                     activeToolDescription = null,
                 )
             }
+
+            if (!producedFinalAnswer) {
+                coroutineContext.ensureActive()
+                val dbMessages = chatRepository.getMessages(sessionId)
+                val wrapMsgs = ContextManager.compactForBudget(
+                    messages = listOf(LlmMessage(role = "system", content = STATIC_SYSTEM_PROMPT)) +
+                        dbMessages.map { it.toLlmMessage(json) } +
+                        LlmMessage(
+                            role = "user",
+                            content = "[FINAL_WRAPUP] Đã đạt giới hạn bước công cụ ($maxSteps bước). Không gọi thêm công cụ; hãy tổng hợp rõ ràng những tệp/kết quả đã hoàn thành và những phần còn dang dở (nếu có) bằng ngôn ngữ của người dùng.",
+                        ),
+                    compactedSummary = activeCompactedSummary,
+                    contextWindowTokens = ContextManager.recommendedWindowTokens(currentRouteModel),
+                    thresholdRatio = settings.autoCompactThreshold,
+                ).messages
+                val wrapAcc = StringBuilder().also { activeContentAcc = it }
+                var wrapCompleted: StreamEvent.Completed? = null
+                var wrapLastEmit = 0L
+                var wrapLastLen = 0
+                runCatching {
+                    fallbackManager.streamWithFailover(
+                        primaryProviderId = currentRouteProvider,
+                        primaryModelId = currentRouteModel,
+                        messages = wrapMsgs,
+                        settings = settings,
+                        sessionId = "${sessionId}_wrapup",
+                        includeTools = false,
+                    ).collect { ev ->
+                        if (ev is FailoverStreamEvent.Inner) {
+                            when (val inner = ev.event) {
+                                is StreamEvent.ContentDelta -> {
+                                    wrapAcc.append(inner.text)
+                                    val now = System.currentTimeMillis()
+                                    if (now - wrapLastEmit >= 90L || wrapAcc.length - wrapLastLen >= 100) {
+                                        wrapLastEmit = now
+                                        wrapLastLen = wrapAcc.length
+                                        _streamState.value = _streamState.value.copy(liveContent = wrapAcc.toString())
+                                    }
+                                }
+                                is StreamEvent.Completed -> wrapCompleted = inner
+                                is StreamEvent.ThinkingDelta -> Unit
+                            }
+                        }
+                    }
+                }
+                val finalSummary = (wrapCompleted?.content?.ifBlank { wrapAcc.toString() } ?: wrapAcc.toString())
+                    .trim()
+                    .ifBlank {
+                        val doneFiles = accumulatedSteps.flatMap { it.touchedFiles }.distinct()
+                        if (doneFiles.isNotEmpty()) {
+                            "Đã hoàn tất xử lý qua $maxSteps bước cho: ${doneFiles.joinToString(", ")}. Bạn có thể yêu cầu mình bổ sung thêm phần tiếp theo nếu cần."
+                        } else {
+                            "Đã hoàn tất tối đa $maxSteps bước xử lý. Bạn hãy kiểm tra kết quả công cụ phía trên hoặc yêu cầu mình làm tiếp phần kế tiếp."
+                        }
+                    }
+                chatRepository.upsertMessage(
+                    ChatMessageEntity(
+                        id = UUID.randomUUID().toString(),
+                        sessionId = sessionId,
+                        role = "assistant",
+                        content = finalSummary,
+                        providerId = currentRouteProvider,
+                        modelId = currentRouteModel,
+                        cachedTokens = highestCachedTokens,
+                    ),
+                )
+                _streamState.value = _streamState.value.copy(liveContent = "", liveThinking = "")
+            }
         } catch (ce: CancellationException) {
             val partialText = activeContentAcc.toString().trim()
             val partialThinking = activeThinkingAcc.toString().trim()
@@ -674,7 +828,9 @@ class AgentEngine(
         }
         val text = buildString {
             if (res.output.isNotBlank()) appendLine(res.output)
-            if (!res.error.isNullOrBlank() && !res.output.contains(res.error)) {
+            if (res.error == "Invalid JSON arguments") {
+                appendLine("[RECOVERY HINT] Tool arguments JSON was invalid or truncated (often caused by sending an entire long report in one call). Break large DOCX reports into incremental calls: call `word_document_tool(action=\"create\")` with cover + Section 1 first, then call `word_document_tool(action=\"append\", markdown=\"...\")` for each subsequent chapter.")
+            } else if (!res.error.isNullOrBlank() && !res.output.contains(res.error)) {
                 appendLine("[error] ${res.error}")
             }
             if (res.touchedFiles.isNotEmpty()) {
@@ -684,13 +840,24 @@ class AgentEngine(
         return Triple(text, res.isSuccess, res.touchedFiles)
     }
 
+    private fun isLengthFinishReason(reason: String?): Boolean =
+        reason?.equals("length", ignoreCase = true) == true ||
+            reason?.equals("MAX_TOKENS", ignoreCase = true) == true
+
+    private fun JsonElement?.asStringOrNull(): String? =
+        (this as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+    private fun JsonElement?.asObjectOrNull(): JsonObject? = this as? JsonObject
+
+    private fun JsonElement?.asArrayOrNull(): JsonArray? = this as? JsonArray
+
     private fun isReadOnlyToolCall(tc: ToolCallData): Boolean =
         toolExecutionManager.isReadOnlyCall(tc.name, tc.argumentsJson)
 
     private fun extractUnlockedGroupsFromCall(tc: ToolCallData): List<String> {
-        val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
-        return obj?.get("groups")?.jsonArray
-            ?.mapNotNull { ToolRouteGroup.fromId(it.jsonPrimitive.content)?.id }
+        val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).asObjectOrNull() }.getOrNull()
+        return obj?.get("groups").asArrayOrNull()
+            ?.mapNotNull { it.asStringOrNull()?.let { id -> ToolRouteGroup.fromId(id)?.id } }
             ?.distinct()
             .orEmpty()
     }
@@ -736,9 +903,9 @@ class AgentEngine(
 
     private fun summarizeToolCallArg(tc: ToolCallData): String = when (tc.name) {
         "spawn_subagent" -> {
-            val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
-            val role = obj?.get("role")?.jsonPrimitive?.content ?: "researcher"
-            val task = obj?.get("task")?.jsonPrimitive?.content.orEmpty().take(55)
+            val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).asObjectOrNull() }.getOrNull()
+            val role = obj?.get("role").asStringOrNull() ?: "researcher"
+            val task = obj?.get("task").asStringOrNull().orEmpty().take(55)
             "subagent($role): $task".trim()
         }
         "activate_tools" -> {
@@ -746,36 +913,36 @@ class AgentEngine(
             "activate $groups".trim()
         }
         "task_plan" -> {
-            val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
-            val goal = obj?.get("goal")?.jsonPrimitive?.content.orEmpty()
-            val count = obj?.get("tasks")?.jsonArray?.size ?: 0
+            val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).asObjectOrNull() }.getOrNull()
+            val goal = obj?.get("goal").asStringOrNull().orEmpty()
+            val count = obj?.get("tasks").asArrayOrNull()?.size ?: 0
             "plan ($count steps): ${goal.take(60)}".trim()
         }
         "memory_tool" -> extractMemorySummary(tc)
         "web_fetch" -> {
             val url = runCatching {
-                json.parseToJsonElement(tc.argumentsJson).jsonObject["url"]?.jsonPrimitive?.content
+                json.parseToJsonElement(tc.argumentsJson).asObjectOrNull()?.get("url").asStringOrNull()
             }.getOrNull()
             url?.trim().orEmpty().ifBlank { tc.argumentsJson.take(120) }
         }
         "plugin_call" -> {
-            val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
-            val pid = obj?.get("plugin_id")?.jsonPrimitive?.content ?: "plugin"
-            val suffix = obj?.get("path_suffix")?.jsonPrimitive?.content.orEmpty()
+            val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).asObjectOrNull() }.getOrNull()
+            val pid = obj?.get("plugin_id").asStringOrNull() ?: "plugin"
+            val suffix = obj?.get("path_suffix").asStringOrNull().orEmpty()
             "$pid $suffix".trim()
         }
         "office_cli" -> extractCommandArg(tc)
         else -> {
-            val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
-            val action = obj?.get("action")?.jsonPrimitive?.content
-                ?: obj?.get("recipe")?.jsonPrimitive?.content
-                ?: obj?.get("goal")?.jsonPrimitive?.content
+            val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).asObjectOrNull() }.getOrNull()
+            val action = obj?.get("action").asStringOrNull()
+                ?: obj?.get("recipe").asStringOrNull()
+                ?: obj?.get("goal").asStringOrNull()
                 ?: ""
-            val file = obj?.get("file")?.jsonPrimitive?.content
-                ?: obj?.get("input_file")?.jsonPrimitive?.content
-                ?: obj?.get("source")?.jsonPrimitive?.content
-                ?: obj?.get("source_file")?.jsonPrimitive?.content
-                ?: obj?.get("table_name")?.jsonPrimitive?.content
+            val file = obj?.get("file").asStringOrNull()
+                ?: obj?.get("input_file").asStringOrNull()
+                ?: obj?.get("source").asStringOrNull()
+                ?: obj?.get("source_file").asStringOrNull()
+                ?: obj?.get("table_name").asStringOrNull()
                 ?: ""
             listOf(tc.name, action, file).filter { it.isNotBlank() }.joinToString(" ").take(100)
         }
@@ -953,9 +1120,9 @@ class AgentEngine(
     }
 
     private fun extractMemorySummary(tc: ToolCallData): String {
-        val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
-        val action = obj?.get("action")?.jsonPrimitive?.content ?: "list"
-        val topic = obj?.get("topic")?.jsonPrimitive?.content ?: obj?.get("query")?.jsonPrimitive?.content.orEmpty()
+        val obj = runCatching { json.parseToJsonElement(tc.argumentsJson).asObjectOrNull() }.getOrNull()
+        val action = obj?.get("action").asStringOrNull() ?: "list"
+        val topic = obj?.get("topic").asStringOrNull() ?: obj?.get("query").asStringOrNull().orEmpty()
         return "memory $action ${topic.take(36)}".trim()
     }
 
@@ -964,8 +1131,8 @@ class AgentEngine(
     }
 
     private fun extractCommandArg(tc: ToolCallData): String {
-        val parsed = runCatching { json.parseToJsonElement(tc.argumentsJson).jsonObject }.getOrNull()
-        val cmd = parsed?.get("command")?.jsonPrimitive?.content
+        val parsed = runCatching { json.parseToJsonElement(tc.argumentsJson).asObjectOrNull() }.getOrNull()
+        val cmd = parsed?.get("command").asStringOrNull()
         if (!cmd.isNullOrBlank()) return cmd
         return tc.argumentsJson.trim().removeSurrounding("\"")
     }
@@ -1100,6 +1267,7 @@ class AgentEngine(
 - Word Pro (`DocxProEngine`) & Image Embedding / Mail Merge:
   * `office docx create "doc.docx" --preset official|contract|report|modern|executive|emerald|minimal [--header "..."] [--footer "..."] [--landscape] --md "..."`
     (Supports `[[COVER: Title | Subtitle | Author/Date]]` executive hero cover with auto first-page header suppression, `[[KPI: 1.5T | Doanh thu || +18% | Tăng trưởng]]` KPI strip, `[[ left || right ]]` 2-col header/signature blocks, semantic callout boxes `> [!NOTE]`/`> [!WARNING]`/`> [!SUCCESS]`/`> [!TIP]`, fenced ` ```code``` ` blocks, `[pagebreak]`, `[center]`/`[right]`/`[justify]`, checklists `- [x]`/`- [ ]`, `1. ` numbered & `- ` bulleted lists, `**bold**` `*italic*` `__underline__` `~~strike~~` `` `code` ``, Markdown tables with alignment `:---:`/`---:` & repeated header rows + auto total row styling, and inline images `![Caption](image.png)`.)
+  * LONG WORD REPORTS (>1200 words or multi-chapter): Build INCREMENTALLY so JSON tool arguments never truncate or timeout! First call `word_document_tool(action="create")` with Cover + Executive Summary + Section 1, then call `word_document_tool(action="append", markdown="...", preset="...")` (or `office docx append "doc.docx" --md "..."`) for each subsequent chapter/appendix.
   * `office docx add-image "doc.docx" "photo.png" [--width-cm 13] [--caption "..."] [--align center|left|right]`
   * `office docx mail-merge "template.docx" "data.xlsx" [--sheet 0] [--prefix "Merged"]`
 - Excel Pro (Executive Dashboards, Multi-sheet, Rich Styles, 55+ Formulas, Multi-Charts & VBA):

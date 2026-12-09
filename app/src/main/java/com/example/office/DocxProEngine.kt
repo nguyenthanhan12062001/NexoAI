@@ -133,6 +133,9 @@ object DocxProEngine {
     private class DocxMediaCollector(
         private val workspaceDir: File?,
         private val maxWidthEmu: Long,
+        private val idOffset: Int = 0,
+        private val filePrefix: String = "img",
+        private val rIdPrefix: String = "rIdImg",
     ) {
         val items = mutableListOf<PreparedDocxImage>()
 
@@ -144,10 +147,10 @@ object DocxProEngine {
             if (candidate != base && !candidate.path.startsWith(base.path + File.separator)) return null
             if (!candidate.exists() || !candidate.isFile) return null
             val payload = encodeImagePayload(candidate) ?: return null
-            val idx = items.size + 1
-            val rId = "rIdImg$idx"
+            val idx = items.size + 1 + idOffset
+            val rId = "$rIdPrefix$idx"
             val ext = payload.ext
-            val targetRelPath = "media/img_$idx.$ext"
+            val targetRelPath = "media/${filePrefix}_$idx.$ext"
             val zipPath = "word/$targetRelPath"
             val desiredMaxEmu = if (widthCmOverride != null) {
                 (widthCmOverride.coerceIn(2f, 18f) * 360_000f).toLong()
@@ -191,7 +194,12 @@ object DocxProEngine {
             "png" -> ImagePayload("png", "image/png", file.readBytes(), w, h)
             "jpg", "jpeg" -> ImagePayload("jpg", "image/jpeg", file.readBytes(), w, h)
             else -> {
-                val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return null
+                var sample = 1
+                while (w / sample > 2048 || h / sample > 2048) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
                 try {
                     val baos = ByteArrayOutputStream()
                     bmp.compress(Bitmap.CompressFormat.PNG, 95, baos)
@@ -412,6 +420,73 @@ object DocxProEngine {
         docXml = when {
             docXml.contains("<w:sectPr") -> docXml.replaceFirst("<w:sectPr", "$drawingPara<w:sectPr")
             docXml.contains("</w:body>") -> docXml.replaceFirst("</w:body>", "$drawingPara</w:body>")
+            else -> throw IllegalStateException("Không tìm thấy thẻ </w:body> trong document.xml")
+        }
+        entries["word/document.xml"] = docXml.toByteArray(Charsets.UTF_8)
+        writeZip(docxFile, entries)
+    }
+
+    fun appendMarkdownToDocx(
+        docxFile: File,
+        markdown: String,
+        presetId: String = "report",
+        workspaceDir: File? = null,
+    ) {
+        val entries = readZip(docxFile)
+        val docBytes = entries["word/document.xml"]
+            ?: throw IllegalStateException("Tệp DOCX thiếu word/document.xml")
+        val preset = PRESETS[presetId.lowercase()] ?: PRESETS.getValue("report")
+
+        var docXml = docBytes.toString(Charsets.UTF_8)
+        val pgW = Regex("""<w:pgSz[^>]*w:w="(\d+)"""").find(docXml)?.groupValues?.get(1)?.toIntOrNull() ?: 11906
+        val marL = Regex("""<w:pgMar[^>]*w:left="(\d+)"""").find(docXml)?.groupValues?.get(1)?.toIntOrNull() ?: 1418
+        val marR = Regex("""<w:pgMar[^>]*w:right="(\d+)"""").find(docXml)?.groupValues?.get(1)?.toIntOrNull() ?: 1134
+        val printableTwips = (pgW - marL - marR).coerceAtLeast(4000)
+        val maxImgWidthEmu = minOf(printableTwips * 635L, 5_400_000L)
+
+        val relsPath = "word/_rels/document.xml.rels"
+        var relsXml = entries[relsPath]?.toString(Charsets.UTF_8)
+            ?: """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>"""
+        val existingIdNums = Regex("""Id="rId(?:AppImg|Img)?(\d+)"""").findAll(relsXml)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .maxOrNull() ?: 0
+        val existingMediaCount = entries.keys.count { it.startsWith("word/media/") }
+        val uniqueOffset = maxOf(existingIdNums, existingMediaCount, 10) + 1
+        val uniqueTag = "app_${System.currentTimeMillis() % 100_000}"
+
+        val mediaCollector = DocxMediaCollector(
+            workspaceDir = workspaceDir ?: docxFile.parentFile,
+            maxWidthEmu = maxImgWidthEmu,
+            idOffset = uniqueOffset,
+            filePrefix = uniqueTag,
+            rIdPrefix = "rIdAppImg",
+        )
+        val appendedBodyXml = buildBodyXml(markdown, preset, printableTwips, mediaCollector)
+
+        if (mediaCollector.items.isNotEmpty()) {
+            val newRels = StringBuilder()
+            val ctXmlOriginal = entries["[Content_Types].xml"]?.toString(Charsets.UTF_8).orEmpty()
+            var ctXml = ctXmlOriginal
+            for (img in mediaCollector.items) {
+                entries[img.zipPath] = img.bytes
+                newRels.append("""<Relationship Id="${img.rId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="${img.targetRelPath}"/>""")
+                if (ctXml.isNotBlank() && !ctXml.contains("""Extension="${img.ext}"""", ignoreCase = true)) {
+                    val mime = if (img.ext == "png") "image/png" else "image/jpeg"
+                    val defaultTag = """<Default Extension="${img.ext}" ContentType="$mime"/></Types>"""
+                    ctXml = ctXml.replace("</Types>", defaultTag)
+                }
+            }
+            relsXml = relsXml.replace("</Relationships>", "$newRels</Relationships>")
+            entries[relsPath] = relsXml.toByteArray(Charsets.UTF_8)
+            if (ctXml != ctXmlOriginal) {
+                entries["[Content_Types].xml"] = ctXml.toByteArray(Charsets.UTF_8)
+            }
+            docXml = ensureWordDrawingNamespaces(docXml)
+        }
+
+        docXml = when {
+            docXml.contains("<w:sectPr") -> docXml.replaceFirst("<w:sectPr", "$appendedBodyXml<w:sectPr")
+            docXml.contains("</w:body>") -> docXml.replaceFirst("</w:body>", "$appendedBodyXml</w:body>")
             else -> throw IllegalStateException("Không tìm thấy thẻ </w:body> trong document.xml")
         }
         entries["word/document.xml"] = docXml.toByteArray(Charsets.UTF_8)
@@ -1291,7 +1366,38 @@ object DocxProEngine {
         }
     }
 
-    private fun xmlEscape(text: String): String = text
+    fun sanitizeXmlChars(text: String): String {
+        if (text.isEmpty()) return text
+        var needsSanitize = false
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val valid = cp == 0x9 || cp == 0xA || cp == 0xD ||
+                (cp in 0x20..0xD7FF) ||
+                (cp in 0xE000..0xFFFD) ||
+                (cp in 0x10000..0x10FFFF)
+            if (!valid) {
+                needsSanitize = true
+                break
+            }
+            i += Character.charCount(cp)
+        }
+        if (!needsSanitize) return text
+        val sb = StringBuilder(text.length)
+        var idx = 0
+        while (idx < text.length) {
+            val cp = text.codePointAt(idx)
+            val valid = cp == 0x9 || cp == 0xA || cp == 0xD ||
+                (cp in 0x20..0xD7FF) ||
+                (cp in 0xE000..0xFFFD) ||
+                (cp in 0x10000..0x10FFFF)
+            if (valid) sb.appendCodePoint(cp)
+            idx += Character.charCount(cp)
+        }
+        return sb.toString()
+    }
+
+    private fun xmlEscape(text: String): String = sanitizeXmlChars(text)
         .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")

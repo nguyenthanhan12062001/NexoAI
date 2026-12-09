@@ -43,14 +43,17 @@ class FallbackManager(private val client: OpenAiCompatClient) {
             )
             send(FailoverStreamEvent.RouteSelected(attempt))
 
-            var emittedAnyContent = false
+            var emittedVisibleContent = false
             var succeeded = false
             var attemptError: Throwable? = null
 
-            // Retry once on transient network blip for same model
+            // Retry on transient network blip for same model before visible tokens stream
             val maxRetries = if (idx == 0) 2 else 1
             for (tryNum in 1..maxRetries) {
                 attemptError = null
+                if (tryNum > 1) {
+                    send(FailoverStreamEvent.RouteSelected(attempt))
+                }
                 try {
                     client.streamCompletion(
                         providerId = candidate.providerId,
@@ -61,8 +64,8 @@ class FallbackManager(private val client: OpenAiCompatClient) {
                         includeOfficeCliTool = includeTools,
                         allowedToolIds = allowedToolIds,
                     ).collect { ev ->
-                        if (ev is StreamEvent.ContentDelta || ev is StreamEvent.ThinkingDelta) {
-                            emittedAnyContent = true
+                        if (ev is StreamEvent.ContentDelta) {
+                            emittedVisibleContent = true
                         }
                         send(FailoverStreamEvent.Inner(ev))
                     }
@@ -73,7 +76,7 @@ class FallbackManager(private val client: OpenAiCompatClient) {
                 } catch (e: LlmException) {
                     attemptError = e
                     if (e.kind == LlmErrorKind.CANCELLED) throw CancellationException("Stopped by user", e)
-                    val canRetrySame = !emittedAnyContent && e.kind == LlmErrorKind.TRANSIENT && tryNum < maxRetries
+                    val canRetrySame = !emittedVisibleContent && e.kind == LlmErrorKind.TRANSIENT && tryNum < maxRetries
                     if (canRetrySame) {
                         delay(800L * tryNum)
                         continue
@@ -90,7 +93,7 @@ class FallbackManager(private val client: OpenAiCompatClient) {
             lastError = attemptError
             val llmErr = attemptError as? LlmException
             val allowFailover = settings.autoFallbackEnabled &&
-                !emittedAnyContent &&
+                !emittedVisibleContent &&
                 (llmErr == null || llmErr.kind != LlmErrorKind.CANCELLED)
 
             if (!allowFailover || idx == candidates.lastIndex) {

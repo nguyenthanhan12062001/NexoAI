@@ -4,6 +4,9 @@
 
 ## Kênh Chính Thức (Stable)
 
+### v1.7.0 (versionCode: 18) — 2026-12-08
+- NexoAI v1.7.0: Khắc phục triệt để lỗi thời gian chờ timeout công cụ Office, tối ưu tạo báo cáo Word dài qua chế độ incremental append, tăng cường độ ổn định luồng AI stream và bảo mật xử lý JSON.
+
 ### v1.6.0 (versionCode: 16) — 2026-12-08
 - NexoAI v1.6.0: Nâng cấp toàn diện hệ sinh thái công cụ — PDF nâng cao (tìm kiếm, trích xuất khối, dịch overlay, xoay/xóa/sắp xếp/đánh số trang, tạo từ ảnh scan, xuất PNG), Word (điền biểu mẫu, trộn thư từ Excel, thay thế chữ qua XML run), PowerPoint (thêm/thay/xóa từng slide, xuất ảnh 16:9 PNG), Excel & Dữ liệu (bảng chéo Pivot + workbook Pivot công thức động SUMIFS/COUNTIFS tự kiểm toán), Tìm kiếm thông minh không dấu, Trí nhớ chỉ đọc cho Sub-Agent và Plugin HTTP CRUD đầy đủ (GET/POST/PUT/PATCH/DELETE) kèm nút Kiểm tra API trực tiếp.
 

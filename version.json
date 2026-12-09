@@ -3,26 +3,35 @@
   "appId": "com.nexo.officeai",
   "appName": "NexoAI",
   "activeChannel": "stable",
-  "nextVersionCode": 17,
+  "nextVersionCode": 19,
   "stable": {
-    "versionName": "1.6.0",
-    "versionCode": 16,
+    "versionName": "1.7.0",
+    "versionCode": 18,
     "minSupportedVersionCode": 1,
-    "tag": "v1.6.0",
+    "tag": "v1.7.0",
     "releaseDate": "2026-12-08",
     "status": "released",
-    "releaseNotes": "NexoAI v1.6.0: Nâng cấp toàn diện hệ sinh thái công cụ — PDF nâng cao (tìm kiếm, trích xuất khối, dịch overlay, xoay/xóa/sắp xếp/đánh số trang, tạo từ ảnh scan, xuất PNG), Word (điền biểu mẫu, trộn thư từ Excel, thay thế chữ qua XML run), PowerPoint (thêm/thay/xóa từng slide, xuất ảnh 16:9 PNG), Excel & Dữ liệu (bảng chéo Pivot + workbook Pivot công thức động SUMIFS/COUNTIFS tự kiểm toán), Tìm kiếm thông minh không dấu, Trí nhớ chỉ đọc cho Sub-Agent và Plugin HTTP CRUD đầy đủ (GET/POST/PUT/PATCH/DELETE) kèm nút Kiểm tra API trực tiếp."
+    "releaseNotes": "NexoAI v1.7.0: Khắc phục triệt để lỗi thời gian chờ timeout công cụ Office, tối ưu tạo báo cáo Word dài qua chế độ incremental append, tăng cường độ ổn định luồng AI stream và bảo mật xử lý JSON."
   },
   "beta": {
-    "versionName": "1.6.0-beta.1",
-    "versionCode": 17,
+    "versionName": "1.7.0-beta.1",
+    "versionCode": 19,
     "minSupportedVersionCode": 1,
-    "tag": "v1.6.0-beta.1",
+    "tag": "v1.7.0-beta.1",
     "releaseDate": "2026-12-08",
     "status": "standby",
-    "releaseNotes": "Nhánh Beta sẵn sàng cho các bản thử nghiệm sau v1.6.0."
+    "releaseNotes": "Nhánh Beta sẵn sàng cho các bản thử nghiệm sau v1.7.0."
   },
   "history": [
+    {
+      "channel": "stable",
+      "versionName": "1.7.0",
+      "versionCode": 18,
+      "minSupportedVersionCode": 1,
+      "tag": "v1.7.0",
+      "releaseDate": "2026-12-08",
+      "releaseNotes": "NexoAI v1.7.0: Khắc phục triệt để lỗi thời gian chờ timeout công cụ Office, tối ưu tạo báo cáo Word dài qua chế độ incremental append, tăng cường độ ổn định luồng AI stream và bảo mật xử lý JSON."
+    },
     {
       "channel": "stable",
       "versionName": "1.6.0",

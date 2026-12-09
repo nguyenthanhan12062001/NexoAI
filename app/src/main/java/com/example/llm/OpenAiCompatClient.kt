@@ -143,6 +143,7 @@ class OpenAiCompatClient(
                     var lastIdForZero: String? = null
                     var reasoningDetails: JsonElement? = null
                     var cachedTokens = 0
+                    var finishReason: String? = null
 
                     while (!source.exhausted()) {
                         currentCoroutineContext().ensureActive()
@@ -154,9 +155,9 @@ class OpenAiCompatClient(
                             continue
                         }
 
-                        val chunk = runCatching { json.parseToJsonElement(dataStr).jsonObject }.getOrNull() ?: continue
+                        val chunk = runCatching { json.parseToJsonElement(dataStr).asObjectOrNull() }.getOrNull() ?: continue
                         chunk["error"]?.let { errEl ->
-                            val msg = errEl.jsonObject["message"]?.jsonPrimitive?.content ?: errEl.toString()
+                            val msg = errEl.asObjectOrNull()?.get("message").asStringOrNull() ?: errEl.toString()
                             throw classifyErrorMessage(429, msg)
                         }
 
@@ -166,32 +167,33 @@ class OpenAiCompatClient(
                             if (parsedCached > cachedTokens) cachedTokens = parsedCached
                         }
 
-                        val choices = chunk["choices"]?.jsonArray ?: continue
-                        val first = choices.firstOrNull()?.jsonObject ?: continue
-                        val delta = first["delta"]?.jsonObject ?: first["message"]?.jsonObject ?: continue
+                        val choices = chunk["choices"].asArrayOrNull() ?: continue
+                        val first = choices.firstOrNull().asObjectOrNull() ?: continue
+                        first["finish_reason"].asStringOrNull()?.takeIf { it.isNotBlank() }?.let {
+                            finishReason = it
+                        }
+                        val delta = first["delta"].asObjectOrNull() ?: first["message"].asObjectOrNull() ?: continue
 
-                        val reasoning = delta["reasoning_content"]?.jsonPrimitive?.content
-                            ?: delta["reasoning"]?.jsonPrimitive?.content
+                        val reasoning = delta["reasoning_content"].asStringOrNull()
+                            ?: delta["reasoning"].asStringOrNull()
                         if (!reasoning.isNullOrEmpty()) {
                             thinkingAcc.append(reasoning)
                             emit(StreamEvent.ThinkingDelta(reasoning))
                         }
                         delta["reasoning_details"]?.let { reasoningDetails = it }
 
-                        val textDelta = delta["content"]?.let {
-                            if (it is JsonPrimitive && it.isString) it.content else null
-                        }
+                        val textDelta = delta["content"].asStringOrNull()
                         if (!textDelta.isNullOrEmpty()) {
                             contentAcc.append(textDelta)
                             emit(StreamEvent.ContentDelta(textDelta))
                         }
 
-                        val tcArray = delta["tool_calls"]?.jsonArray
+                        val tcArray = delta["tool_calls"].asArrayOrNull()
                         if (tcArray != null) {
                             for (tcEl in tcArray) {
-                                val tc = tcEl.jsonObject
-                                val rawIndex = tc["index"]?.jsonPrimitive?.intOrNull ?: 0
-                                val tcId = tc["id"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                                val tc = tcEl.asObjectOrNull() ?: continue
+                                val rawIndex = (tc["index"] as? JsonPrimitive)?.intOrNull ?: 0
+                                val tcId = tc["id"].asStringOrNull()?.takeIf { it.isNotBlank() }
                                 // Handle gateways that emit multiple tool calls with index=0
                                 val key = if (tcId != null && rawIndex == 0 && lastIdForZero != null && lastIdForZero != tcId) {
                                     activeIndex++
@@ -205,11 +207,11 @@ class OpenAiCompatClient(
                                     ToolAccumulator(id = tcId ?: "call_${UUID.randomUUID().toString().take(8)}")
                                 }
                                 if (tcId != null) acc.id = tcId
-                                val fn = tc["function"]?.jsonObject
-                                fn?.get("name")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let {
+                                val fn = tc["function"].asObjectOrNull()
+                                fn?.get("name").asStringOrNull()?.takeIf { it.isNotBlank() }?.let {
                                     acc.name.append(it)
                                 }
-                                fn?.get("arguments")?.jsonPrimitive?.content?.let {
+                                fn?.get("arguments").asStringOrNull()?.let {
                                     acc.args.append(it)
                                 }
                             }
@@ -234,6 +236,7 @@ class OpenAiCompatClient(
                             toolCalls = tools,
                             reasoningDetailsJson = reasoningDetails?.toString(),
                             cachedTokens = cachedTokens,
+                            finishReason = finishReason,
                         ),
                     )
                 }
@@ -566,6 +569,7 @@ class OpenAiCompatClient(
                 val contentAcc = StringBuilder()
                 val toolCalls = mutableListOf<ToolCallData>()
                 var cachedTokens = 0
+                var finishReason: String? = null
 
                 while (!source.exhausted()) {
                     currentCoroutineContext().ensureActive()
@@ -573,22 +577,25 @@ class OpenAiCompatClient(
                     if (!line.startsWith("data:")) continue
                     val dataStr = line.removePrefix("data:").trim()
                     if (dataStr.isEmpty() || dataStr == "[DONE]") continue
-                    val obj = runCatching { json.parseToJsonElement(dataStr).jsonObject }.getOrNull() ?: continue
-                    obj["usageMetadata"]?.jsonObject?.get("cachedContentTokenCount")?.jsonPrimitive?.intOrNull?.let { c ->
+                    val obj = runCatching { json.parseToJsonElement(dataStr).asObjectOrNull() }.getOrNull() ?: continue
+                    (obj["usageMetadata"].asObjectOrNull()?.get("cachedContentTokenCount") as? JsonPrimitive)?.intOrNull?.let { c ->
                         if (c > cachedTokens) cachedTokens = c
                     }
-                    val candidates = obj["candidates"]?.jsonArray ?: continue
-                    val parts = candidates.firstOrNull()?.jsonObject
-                        ?.get("content")?.jsonObject
-                        ?.get("parts")?.jsonArray ?: continue
+                    val candidates = obj["candidates"].asArrayOrNull() ?: continue
+                    val firstCand = candidates.firstOrNull().asObjectOrNull() ?: continue
+                    firstCand["finishReason"].asStringOrNull()?.takeIf { it.isNotBlank() }?.let {
+                        finishReason = it
+                    }
+                    val parts = firstCand["content"].asObjectOrNull()
+                        ?.get("parts").asArrayOrNull() ?: continue
                     for (partEl in parts) {
-                        val part = partEl.jsonObject
-                        part["text"]?.jsonPrimitive?.content?.let { text ->
+                        val part = partEl.asObjectOrNull() ?: continue
+                        part["text"].asStringOrNull()?.let { text ->
                             contentAcc.append(text)
                             emit(StreamEvent.ContentDelta(text))
                         }
-                        part["functionCall"]?.jsonObject?.let { fnCall ->
-                            val fnName = fnCall["name"]?.jsonPrimitive?.content ?: "office_cli"
+                        part["functionCall"].asObjectOrNull()?.let { fnCall ->
+                            val fnName = fnCall["name"].asStringOrNull() ?: "office_cli"
                             val args = fnCall["args"]?.toString() ?: "{}"
                             toolCalls.add(
                                 ToolCallData(
@@ -607,11 +614,17 @@ class OpenAiCompatClient(
                         thinking = null,
                         toolCalls = toolCalls,
                         cachedTokens = cachedTokens,
+                        finishReason = finishReason,
                     ),
                 )
             }
         } catch (ce: CancellationException) {
             throw ce
+        } catch (e: SocketTimeoutException) {
+            if (call.isCanceled() || !currentCoroutineContext().isActive) {
+                throw CancellationException("Stopped by user", e)
+            }
+            throw LlmException(LlmErrorKind.TRANSIENT, 0, "Kết nối tới Gemini bị timeout: ${e.message}", e)
         } catch (e: IOException) {
             if (call.isCanceled() || !currentCoroutineContext().isActive) {
                 throw CancellationException("Stopped by user", e)
@@ -926,25 +939,27 @@ class OpenAiCompatClient(
     }
 
     private fun parseNonStreamingJson(raw: String): StreamEvent.Completed {
-        val obj = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+        val obj = runCatching { json.parseToJsonElement(raw).asObjectOrNull() }.getOrNull()
             ?: return StreamEvent.Completed(raw, null, emptyList())
         obj["error"]?.let {
-            throw classifyErrorMessage(429, it.toString())
+            val msg = it.asObjectOrNull()?.get("message").asStringOrNull() ?: it.toString()
+            throw classifyErrorMessage(429, msg)
         }
         val cachedTokens = obj["usage"]?.let { extractCachedTokens(it) } ?: 0
-        val msg = obj["choices"]?.jsonArray?.firstOrNull()?.jsonObject
-            ?.get("message")?.jsonObject
-            ?: return StreamEvent.Completed(raw, null, emptyList(), cachedTokens = cachedTokens)
-        val content = msg["content"]?.jsonPrimitive?.content.orEmpty()
-        val thinking = msg["reasoning_content"]?.jsonPrimitive?.content
-        val toolCalls = (msg["tool_calls"] as? JsonArray)?.mapNotNull { el ->
-            val tc = el.jsonObject
-            val fn = tc["function"]?.jsonObject ?: return@mapNotNull null
-            val name = fn["name"]?.jsonPrimitive?.content ?: return@mapNotNull null
+        val choice = obj["choices"].asArrayOrNull()?.firstOrNull().asObjectOrNull()
+        val finishReason = choice?.get("finish_reason").asStringOrNull()
+        val msg = choice?.get("message").asObjectOrNull()
+            ?: return StreamEvent.Completed(raw, null, emptyList(), cachedTokens = cachedTokens, finishReason = finishReason)
+        val content = msg["content"].asStringOrNull().orEmpty()
+        val thinking = msg["reasoning_content"].asStringOrNull() ?: msg["reasoning"].asStringOrNull()
+        val toolCalls = msg["tool_calls"].asArrayOrNull()?.mapNotNull { el ->
+            val tc = el.asObjectOrNull() ?: return@mapNotNull null
+            val fn = tc["function"].asObjectOrNull() ?: return@mapNotNull null
+            val name = fn["name"].asStringOrNull()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             ToolCallData(
-                id = tc["id"]?.jsonPrimitive?.content ?: "call_${UUID.randomUUID().toString().take(8)}",
+                id = tc["id"].asStringOrNull()?.takeIf { it.isNotBlank() } ?: "call_${UUID.randomUUID().toString().take(8)}",
                 name = name,
-                argumentsJson = fn["arguments"]?.jsonPrimitive?.content ?: "{}",
+                argumentsJson = fn["arguments"].asStringOrNull() ?: "{}",
             )
         }.orEmpty()
         return StreamEvent.Completed(
@@ -952,17 +967,25 @@ class OpenAiCompatClient(
             thinking = thinking,
             toolCalls = toolCalls,
             cachedTokens = cachedTokens,
+            finishReason = finishReason,
         )
     }
 
     private fun extractCachedTokens(usageEl: JsonElement): Int {
-        val usage = runCatching { usageEl.jsonObject }.getOrNull() ?: return 0
-        val openAiCached = usage["prompt_tokens_details"]?.jsonObject
-            ?.get("cached_tokens")?.jsonPrimitive?.intOrNull ?: 0
-        val anthropicCached = usage["cache_read_input_tokens"]?.jsonPrimitive?.intOrNull ?: 0
-        val directCached = usage["cached_tokens"]?.jsonPrimitive?.intOrNull ?: 0
+        val usage = usageEl.asObjectOrNull() ?: return 0
+        val openAiCached = (usage["prompt_tokens_details"].asObjectOrNull()
+            ?.get("cached_tokens") as? JsonPrimitive)?.intOrNull ?: 0
+        val anthropicCached = (usage["cache_read_input_tokens"] as? JsonPrimitive)?.intOrNull ?: 0
+        val directCached = (usage["cached_tokens"] as? JsonPrimitive)?.intOrNull ?: 0
         return maxOf(openAiCached, anthropicCached, directCached)
     }
+
+    private fun JsonElement?.asStringOrNull(): String? =
+        (this as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+    private fun JsonElement?.asObjectOrNull(): JsonObject? = this as? JsonObject
+
+    private fun JsonElement?.asArrayOrNull(): JsonArray? = this as? JsonArray
 
     private fun classifyHttpError(code: Int, body: String, providerName: String): LlmException {
         return classifyErrorMessage(code, "$providerName ($code): ${body.ifBlank { "Request failed" }}")

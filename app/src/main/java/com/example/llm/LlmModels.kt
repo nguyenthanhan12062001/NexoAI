@@ -77,5 +77,6 @@ sealed interface StreamEvent {
         val toolCalls: List<ToolCallData>,
         val reasoningDetailsJson: String? = null,
         val cachedTokens: Int = 0,
+        val finishReason: String? = null,
     ) : StreamEvent
 }

@@ -8,6 +8,7 @@ import com.example.validation.ValidationEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -139,6 +140,15 @@ class ToolExecutionManager(
                     handler.execute(args, ctx)
                 }
             }
+        } catch (te: TimeoutCancellationException) {
+            ToolExecutionResult(
+                executionId = executionId,
+                toolId = toolId,
+                status = ExecutionStatus.FAILED,
+                output = "Tool '$toolId' timed out after ${handler.metadata.timeoutMs / 1000}s. Split large documents or batch operations into smaller steps (e.g., create initial sections then append).",
+                error = "Timed out after ${handler.metadata.timeoutMs}ms",
+                durationMs = System.currentTimeMillis() - startedAt,
+            )
         } catch (ce: CancellationException) {
             val cancelRes = ToolExecutionResult(
                 executionId = executionId,

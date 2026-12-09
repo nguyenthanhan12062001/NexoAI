@@ -51,6 +51,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -1079,25 +1080,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun launchChatTurn(text: String, targetSessionIdOverride: String? = null) {
         stoppedByUser = false
+        val previousJob = activeTurnJob
         activeTurnJob = viewModelScope.launch {
-            val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
-            val curSettings = settings.value
-            val resolvedSession = when {
-                !targetSessionIdOverride.isNullOrBlank() ->
-                    sessions.value.firstOrNull { it.id == targetSessionIdOverride } ?: activeSession.value
-                else -> activeSession.value
-            } ?: chatRepo.createSession(
-                workspaceId = ws.id,
-                title = text.take(48),
-                providerId = curSettings.activeProviderId,
-                modelId = curSettings.activeModelId,
-            ).also { _activeSessionId.value = it.id }
-
-            saveChatScrollState(resolvedSession.id, index = 0, offset = 0, wasAtBottom = true)
-            val docIds = chatRepo.decodeAttachedDocIds(resolvedSession.attachedDocIdsJson)
-            val attached = workspaceRepo.getDocumentsByIds(docIds)
+            runCatching { previousJob?.cancelAndJoin() }
+            var resolvedSessionId: String? = targetSessionIdOverride
+            var activeWsIdForQueue: String? = null
             var finishedNormally = false
             try {
+                val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+                activeWsIdForQueue = ws.id
+                val curSettings = settings.value
+                val resolvedSession = when {
+                    !targetSessionIdOverride.isNullOrBlank() ->
+                        sessions.value.firstOrNull { it.id == targetSessionIdOverride } ?: activeSession.value
+                    else -> activeSession.value
+                } ?: chatRepo.createSession(
+                    workspaceId = ws.id,
+                    title = text.take(48),
+                    providerId = curSettings.activeProviderId,
+                    modelId = curSettings.activeModelId,
+                ).also { _activeSessionId.value = it.id }
+                resolvedSessionId = resolvedSession.id
+
+                saveChatScrollState(resolvedSession.id, index = 0, offset = 0, wasAtBottom = true)
+                val docIds = chatRepo.decodeAttachedDocIds(resolvedSession.attachedDocIdsJson)
+                val attached = workspaceRepo.getDocumentsByIds(docIds)
                 agentEngine.runTurn(
                     sessionId = resolvedSession.id,
                     userText = text,
@@ -1105,13 +1112,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     attachedDocs = attached,
                 )
                 finishedNormally = !stoppedByUser
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                agentEngine.cancelImmediately()
+                _statusToast.value = t.message ?: "Lỗi xử lý yêu cầu"
             } finally {
                 if (finishedNormally) {
-                    val activeWsId = activeWorkspace.value?.id ?: ws.id
-                    val nextQueued = _messageQueue.value.firstOrNull { it.workspaceId == activeWsId }
-                    if (nextQueued != null) {
-                        _messageQueue.value = _messageQueue.value.filterNot { it.id == nextQueued.id }
-                        launchChatTurn(nextQueued.text, targetSessionIdOverride = nextQueued.sessionId ?: resolvedSession.id)
+                    val activeWsId = activeWorkspace.value?.id ?: activeWsIdForQueue
+                    val nextQueued = if (activeWsId != null) {
+                        _messageQueue.value.firstOrNull { it.workspaceId == activeWsId }
+                    } else null
+                    val queued = nextQueued ?: _messageQueue.value.firstOrNull()
+                    if (queued != null && (activeWsId == null || queued.workspaceId == activeWsId)) {
+                        _messageQueue.value = _messageQueue.value.filterNot { it.id == queued.id }
+                        launchChatTurn(queued.text, targetSessionIdOverride = queued.sessionId ?: resolvedSessionId)
                     }
                 }
             }
@@ -1129,35 +1144,54 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val clean = updatedText.trim()
         if (clean.isBlank()) return
         viewModelScope.launch {
-            activeTurnJob?.cancel()
-            agentEngine.cancelImmediately()
-            chatRepo.deleteMessagesFrom(userMessage.sessionId, userMessage.createdAt)
-            launchChatTurn(clean, targetSessionIdOverride = userMessage.sessionId)
+            try {
+                activeTurnJob?.cancelAndJoin()
+                agentEngine.cancelImmediately()
+                chatRepo.deleteMessagesFrom(userMessage.sessionId, userMessage.createdAt)
+                launchChatTurn(clean, targetSessionIdOverride = userMessage.sessionId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _statusToast.value = t.message ?: "Không thể gửi lại tin nhắn"
+            }
         }
     }
 
     fun regenerateAssistantMessage(assistantMessage: ChatMessageEntity) {
         viewModelScope.launch {
-            val session = chatRepo.getSession(assistantMessage.sessionId) ?: return@launch
-            val msgs = chatRepo.getMessages(session.id)
-            val prevUser = msgs.lastOrNull { it.role == "user" && it.createdAt < assistantMessage.createdAt }
-                ?: return@launch
-            activeTurnJob?.cancel()
-            agentEngine.cancelImmediately()
-            chatRepo.deleteMessagesFrom(session.id, prevUser.createdAt + 1)
+            try {
+                val session = chatRepo.getSession(assistantMessage.sessionId) ?: return@launch
+                val msgs = chatRepo.getMessages(session.id)
+                val prevUser = msgs.lastOrNull { it.role == "user" && it.createdAt < assistantMessage.createdAt }
+                    ?: return@launch
+                activeTurnJob?.cancelAndJoin()
+                agentEngine.cancelImmediately()
+                chatRepo.deleteMessagesFrom(session.id, prevUser.createdAt + 1)
 
-            stoppedByUser = false
-            activeTurnJob = viewModelScope.launch {
-                val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
-                val docIds = chatRepo.decodeAttachedDocIds(session.attachedDocIdsJson)
-                val attached = workspaceRepo.getDocumentsByIds(docIds)
-                agentEngine.runTurn(
-                    sessionId = session.id,
-                    userText = prevUser.content,
-                    workspace = ws,
-                    attachedDocs = attached,
-                    appendUserMessage = false,
-                )
+                stoppedByUser = false
+                activeTurnJob = viewModelScope.launch {
+                    try {
+                        val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+                        val docIds = chatRepo.decodeAttachedDocIds(session.attachedDocIdsJson)
+                        val attached = workspaceRepo.getDocumentsByIds(docIds)
+                        agentEngine.runTurn(
+                            sessionId = session.id,
+                            userText = prevUser.content,
+                            workspace = ws,
+                            attachedDocs = attached,
+                            appendUserMessage = false,
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        agentEngine.cancelImmediately()
+                        _statusToast.value = t.message ?: "Không thể tạo lại phản hồi"
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _statusToast.value = t.message ?: "Không thể tạo lại phản hồi"
             }
         }
     }

@@ -1098,7 +1098,8 @@ fun ChatScreen(
                                                 }
                                             } else {
                                                 val cmd = runCatching {
-                                                    json.parseToJsonElement(tc.argumentsJson).jsonObject["command"]?.jsonPrimitive?.content
+                                                    val el = json.parseToJsonElement(tc.argumentsJson).jsonObject["command"]
+                                                    (el as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
                                                 }.getOrNull() ?: tc.name
                                                 val matchedResult = messages.drop(idx + 1)
                                                     .firstOrNull { it.role == "tool" && it.toolCallId == tc.id }
@@ -1201,7 +1202,10 @@ fun ChatScreen(
                                                 .border(1.dp, colors.border.copy(alpha = 0.65f), RoundedCornerShape(18.dp)),
                                         ) {
                                             Box(modifier = Modifier.padding(14.dp)) {
-                                                MarkdownText(markdown = streamState.liveContent)
+                                                MarkdownText(
+                                                    markdown = streamState.liveContent,
+                                                    enableSelection = false,
+                                                )
                                             }
                                         }
                                     }

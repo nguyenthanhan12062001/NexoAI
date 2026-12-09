@@ -504,13 +504,29 @@ class OfficeCliExecutor(
                 CliResult(0, "Created DOCX ${outFile.name} (preset=$preset, ${formatBytes(outFile.length())}).", touchedFiles = listOf(outFile))
             }
             "append" -> {
-                val file = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office docx append <file> <text> [--heading 1..3]"))
-                val text = args.getOrNull(2) ?: return CliResult(1, "", "Missing paragraph text")
-                val heading = flagInt(args, "--heading") ?: 0
-                safeEdit(workspaceId, workspaceDir, file, "docx_append") { working ->
-                    KotlinOoxmlEngine.appendDocxParagraph(working, text.replace("\\n", "\n"), heading)
+                val file = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office docx append <file.docx> <text> [--heading 1..3] OR office docx append <file.docx> --md \"## Section...\" [--preset report]"))
+                val md = flagString(args, "--md") ?: flagString(args, "--markdown")
+                if (md != null) {
+                    val preset = flagString(args, "--preset") ?: "report"
+                    safeEdit(workspaceId, workspaceDir, file, "docx_append_md") { working ->
+                        DocxProEngine.appendMarkdownToDocx(
+                            docxFile = working,
+                            markdown = md.replace("\\n", "\n"),
+                            presetId = preset,
+                            workspaceDir = workspaceDir,
+                        )
+                    }
+                    CliResult(0, "Appended styled Markdown section to ${file.name}.", touchedFiles = listOf(file))
+                } else {
+                    val text = flagString(args, "--text")
+                        ?: args.getOrNull(2)?.takeIf { !it.startsWith("--") }
+                        ?: return CliResult(1, "", "Missing paragraph text or --md content")
+                    val heading = flagInt(args, "--heading") ?: 0
+                    safeEdit(workspaceId, workspaceDir, file, "docx_append") { working ->
+                        KotlinOoxmlEngine.appendDocxParagraph(working, text.replace("\\n", "\n"), heading)
+                    }
+                    CliResult(0, "Appended paragraph to ${file.name}.", touchedFiles = listOf(file))
                 }
-                CliResult(0, "Appended paragraph to ${file.name}.", touchedFiles = listOf(file))
             }
             "add-image", "insert-image" -> {
                 val docArg = args.getOrNull(1)
@@ -1093,15 +1109,20 @@ class OfficeCliExecutor(
             for (ch in input) {
                 when {
                     escaped -> {
-                        current.append(ch)
+                        if (quote == '"') {
+                            when (ch) {
+                                '"', '\\' -> current.append(ch)
+                                'n' -> current.append("\\n")
+                                't' -> current.append("\\t")
+                                else -> current.append('\\').append(ch)
+                            }
+                        } else {
+                            current.append(ch)
+                        }
                         escaped = false
                     }
                     ch == '\\' && quote != '\'' -> {
-                        if (quote == '"') {
-                            current.append(ch)
-                        } else {
-                            escaped = true
-                        }
+                        escaped = true
                     }
                     quote != null -> {
                         if (ch == quote) {

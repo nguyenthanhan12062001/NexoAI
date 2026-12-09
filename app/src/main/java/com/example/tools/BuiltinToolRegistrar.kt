@@ -135,7 +135,7 @@ object BuiltinToolRegistrar {
                     ),
                     requiredPermissions = setOf(ToolPermission.READ, ToolPermission.WRITE, ToolPermission.EXECUTE),
                     riskLevel = ToolRiskLevel.MEDIUM,
-                    timeoutMs = 60_000L,
+                    timeoutMs = 120_000L,
                 )
 
                 override fun isReadOnlyInvocation(args: JsonObject): Boolean {
@@ -605,6 +605,7 @@ object BuiltinToolRegistrar {
                     ),
                     requiredPermissions = setOf(ToolPermission.READ, ToolPermission.WRITE),
                     riskLevel = ToolRiskLevel.LOW,
+                    timeoutMs = 120_000L,
                 )
 
                 override fun isReadOnlyInvocation(args: JsonObject): Boolean {
@@ -762,7 +763,7 @@ object BuiltinToolRegistrar {
                     id = "word_document_tool",
                     displayName = "Word DOCX Engine",
                     category = ToolCategory.OFFICE,
-                    description = "Create executive styled DOCX documents (cover banners, KPI strips, semantic callouts, fenced code, aligned/total tables, checklists, images), read DOCX content as Markdown, fill {{Key}}/{Key}/[Key] templates, run XLSX->DOCX mail merge, find & replace text across runs/headers/footers, append paragraphs, insert images, or apply A4 page layout in-place.",
+                    description = "Create executive styled DOCX documents (cover banners, KPI strips, semantic callouts, fenced code, aligned/total tables, checklists, images), read DOCX content as Markdown, append full Markdown sections or paragraphs incrementally (recommended for long reports), fill {{Key}}/{Key}/[Key] templates, run XLSX->DOCX mail merge, find & replace text across runs/headers/footers, insert images, or apply A4 page layout in-place.",
                     parameterSchema = schemaObj(
                         props = mapOf(
                             "action" to propEnum("Action", listOf("create", "read", "append", "add_image", "format_a4", "fill_template", "mail_merge", "replace")),
@@ -775,11 +776,11 @@ object BuiltinToolRegistrar {
                             "max_rows" to propInt("Max rows for mail_merge (default 50, max 50)"),
                             "find" to propStr("Text to find for replace"),
                             "replace" to propStr("Replacement text for replace"),
-                            "markdown" to propStr("Markdown body for create"),
+                            "markdown" to propStr("Markdown body for create or incremental append (preferred for multi-chapter reports)"),
                             "preset" to propStr("Preset: official | contract | report | modern | executive | emerald | minimal"),
                             "header" to propStr("Optional running header"),
                             "footer" to propStr("Optional running footer"),
-                            "text" to propStr("Paragraph text for append"),
+                            "text" to propStr("Paragraph or Markdown text for append"),
                             "image_file" to propStr("Workspace image filename for add_image"),
                             "caption" to propStr("Optional image caption"),
                             "landscape" to propBool("Landscape orientation for create or format_a4"),
@@ -788,6 +789,7 @@ object BuiltinToolRegistrar {
                     ),
                     requiredPermissions = setOf(ToolPermission.READ, ToolPermission.WRITE),
                     riskLevel = ToolRiskLevel.LOW,
+                    timeoutMs = 120_000L,
                 )
 
                 override fun isReadOnlyInvocation(args: JsonObject): Boolean =
@@ -817,11 +819,37 @@ object BuiltinToolRegistrar {
                         }
                         "read" -> ok(metadata.id, KotlinOoxmlEngine.readDocxMarkdown(file))
                         "append" -> {
-                            val txt = args.str("text") ?: return fail(metadata.id, "Missing 'text' for append.")
-                            fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, file, "docx_append") { w ->
-                                KotlinOoxmlEngine.appendDocxParagraph(w, txt)
+                            val md = args.str("markdown")?.takeIf { it.isNotBlank() }
+                            val txt = args.str("text")?.takeIf { it.isNotBlank() }
+                            val preset = args.str("preset") ?: "report"
+                            if (md != null) {
+                                fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, file, "docx_append_md") { w ->
+                                    DocxProEngine.appendMarkdownToDocx(
+                                        docxFile = w,
+                                        markdown = md,
+                                        presetId = preset,
+                                        workspaceDir = ctx.workspaceDir,
+                                    )
+                                }
+                                ok(metadata.id, "Appended Markdown section to ${file.name} (preset=$preset).", listOf(file.name))
+                            } else if (txt != null) {
+                                fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, file, "docx_append") { w ->
+                                    val looksLikeMarkdown = txt.contains("\n") || txt.trimStart().startsWith("#") || txt.contains("|")
+                                    if (looksLikeMarkdown) {
+                                        DocxProEngine.appendMarkdownToDocx(
+                                            docxFile = w,
+                                            markdown = txt,
+                                            presetId = preset,
+                                            workspaceDir = ctx.workspaceDir,
+                                        )
+                                    } else {
+                                        KotlinOoxmlEngine.appendDocxParagraph(w, txt)
+                                    }
+                                }
+                                ok(metadata.id, "Appended content to ${file.name}.", listOf(file.name))
+                            } else {
+                                return fail(metadata.id, "Missing 'markdown' or 'text' for append.")
                             }
-                            ok(metadata.id, "Appended paragraph to ${file.name}.", listOf(file.name))
                         }
                         "add_image" -> {
                             val imgName = args.str("image_file") ?: return fail(metadata.id, "Missing 'image_file'.")
@@ -930,7 +958,7 @@ object BuiltinToolRegistrar {
                     ),
                     requiredPermissions = setOf(ToolPermission.READ, ToolPermission.WRITE),
                     riskLevel = ToolRiskLevel.LOW,
-                    timeoutMs = 50_000L,
+                    timeoutMs = 120_000L,
                 )
 
                 override fun isReadOnlyInvocation(args: JsonObject): Boolean =
@@ -1122,6 +1150,7 @@ object BuiltinToolRegistrar {
                     ),
                     requiredPermissions = setOf(ToolPermission.READ, ToolPermission.WRITE),
                     riskLevel = ToolRiskLevel.LOW,
+                    timeoutMs = 120_000L,
                 )
 
                 override fun isReadOnlyInvocation(args: JsonObject): Boolean =
