@@ -117,7 +117,7 @@ class SubAgentEngine(
             appendLine("- Reply in ${settings.responseLanguage}.")
             appendLine("- Stay strictly focused on the delegated task; return a dense, well-structured summary (under 700 words) with exact numbers, file citations, or created filenames.")
             if (!allowWrite) {
-                appendLine("- READ-ONLY mode: do not attempt to create or modify files.")
+                appendLine("- READ-ONLY mode: do not attempt to create or modify files. You may call memory_tool only with action='search' or 'list'.")
             }
             if (workspaceFiles.isNotBlank()) {
                 appendLine("- Available workspace files: $workspaceFiles")
@@ -275,6 +275,7 @@ class SubAgentEngine(
     companion object {
         private val READ_TOOLS = setOf(
             "office_cli",
+            "memory_tool",
             "file_search_tool",
             "file_metadata_tool",
             "data_csv_json_tool",

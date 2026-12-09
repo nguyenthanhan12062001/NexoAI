@@ -269,6 +269,8 @@ data class EcosystemUiStrings(
     val pluginMethodLabel: String,
     val pluginHeadersLabel: String,
     val pluginParamsLabel: String,
+    val pluginTestButtonLabel: String,
+    val pluginTestingLabel: String,
     val builtinBadge: String,
     val activeCountFormat: (Int) -> String,
     val toolEcosystemTitle: String,
@@ -509,6 +511,8 @@ data class AppStrings(
     val pluginMethodLabel: String get() = ecosystem.pluginMethodLabel
     val pluginHeadersLabel: String get() = ecosystem.pluginHeadersLabel
     val pluginParamsLabel: String get() = ecosystem.pluginParamsLabel
+    val pluginTestButtonLabel: String get() = ecosystem.pluginTestButtonLabel
+    val pluginTestingLabel: String get() = ecosystem.pluginTestingLabel
     val builtinBadge: String get() = ecosystem.builtinBadge
     val activeCountFormat: (Int) -> String get() = ecosystem.activeCountFormat
 
@@ -863,6 +867,8 @@ private fun vietnameseStrings() = AppStrings(
         pluginMethodLabel = "Phương thức HTTP",
         pluginHeadersLabel = "Headers (JSON)",
         pluginParamsLabel = "Tham số mặc định (JSON)",
+        pluginTestButtonLabel = "Kiểm tra API",
+        pluginTestingLabel = "Đang thử...",
         builtinBadge = "MẶC ĐỊNH",
         activeCountFormat = { count -> "$count đang bật" },
         toolEcosystemTitle = "Hệ sinh thái Công cụ & Quy trình",
@@ -1151,6 +1157,8 @@ private fun englishStrings() = AppStrings(
         pluginMethodLabel = "HTTP Method",
         pluginHeadersLabel = "Headers (JSON)",
         pluginParamsLabel = "Default params (JSON)",
+        pluginTestButtonLabel = "Test API",
+        pluginTestingLabel = "Testing...",
         builtinBadge = "BUILT-IN",
         activeCountFormat = { count -> "$count active" },
         toolEcosystemTitle = "Tool Ecosystem & Workflows",
@@ -1439,6 +1447,8 @@ private fun indonesianStrings() = AppStrings(
         pluginMethodLabel = "Metode HTTP",
         pluginHeadersLabel = "Header (JSON)",
         pluginParamsLabel = "Parameter default (JSON)",
+        pluginTestButtonLabel = "Uji API",
+        pluginTestingLabel = "Menguji...",
         builtinBadge = "BAWAAN",
         activeCountFormat = { count -> "$count aktif" },
         toolEcosystemTitle = "Ekosistem Alat & Alur Kerja",

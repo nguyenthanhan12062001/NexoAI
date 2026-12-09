@@ -110,47 +110,79 @@ class WorkspaceRepository(
         withContext(Dispatchers.IO) {
             val dir = workspaceDir(workspaceId)
             val imported = mutableListOf<DocumentEntity>()
-            val childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(
-                treeUri,
-                android.provider.DocumentsContract.getDocumentId(treeUri)
-            )
+            val rootDocId = runCatching { android.provider.DocumentsContract.getTreeDocumentId(treeUri) }
+                .getOrElse {
+                    runCatching { android.provider.DocumentsContract.getDocumentId(treeUri) }.getOrNull()
+                }
+                ?: return@withContext emptyList()
+
             val projection = arrayOf(
                 android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
                 android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,
-                android.provider.DocumentsContract.Document.COLUMN_SIZE
             )
-            runCatching {
-                context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                    val idCol = cursor.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                    val nameCol = cursor.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                    val mimeCol = cursor.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
-                    while (cursor.moveToNext()) {
-                        val docId = if (idCol >= 0) cursor.getString(idCol) else null
-                        val displayName = if (nameCol >= 0) cursor.getString(nameCol) else null
-                        if (docId == null || displayName == null) continue
-                        val fileUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                        val safeName = deduplicateFileName(dir, sanitizeFileName(displayName))
-                        val outFile = File(dir, safeName)
-                        val mime = if (mimeCol >= 0) cursor.getString(mimeCol) else null ?: guessMimeFromName(safeName)
-                        context.contentResolver.openInputStream(fileUri)?.use { input ->
-                            outFile.outputStream().use { output ->
-                                input.copyTo(output)
+            val pendingDirs = ArrayDeque<Pair<String, Int>>()
+            val visitedDirs = HashSet<String>()
+            pendingDirs.add(rootDocId to 0)
+            val maxFiles = 150
+
+            while (pendingDirs.isNotEmpty() && imported.size < maxFiles) {
+                val (currentDocId, depth) = pendingDirs.removeFirst()
+                if (!visitedDirs.add(currentDocId)) continue
+
+                val childrenUri = runCatching {
+                    android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, currentDocId)
+                }.getOrNull() ?: continue
+
+                runCatching {
+                    context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                        val idCol = cursor.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                        val nameCol = cursor.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                        val mimeCol = cursor.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE)
+
+                        while (cursor.moveToNext() && imported.size < maxFiles) {
+                            val docId = if (idCol >= 0) cursor.getString(idCol) else null
+                            val displayName = if (nameCol >= 0) cursor.getString(nameCol) else null
+                            if (docId.isNullOrBlank() || displayName.isNullOrBlank()) continue
+
+                            val rawMime = if (mimeCol >= 0) cursor.getString(mimeCol) else null
+                            if (rawMime == android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
+                                if (depth < 2) {
+                                    pendingDirs.add(docId to (depth + 1))
+                                }
+                                continue
                             }
-                        } ?: continue
-                        val entity = DocumentEntity(
-                            id = UUID.randomUUID().toString(),
-                            workspaceId = workspaceId,
-                            fileName = safeName,
-                            relativePath = safeName,
-                            mimeType = mime,
-                            extension = outFile.extension.lowercase(),
-                            sizeBytes = outFile.length(),
-                            importedAt = System.currentTimeMillis(),
-                            isGeneratedByAi = false,
-                        )
-                        documentDao.upsert(entity)
-                        imported.add(entity)
+
+                            runCatching {
+                                val fileUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                                val safeName = deduplicateFileName(dir, sanitizeFileName(displayName))
+                                val outFile = File(dir, safeName)
+                                val mime = rawMime?.takeIf { it.isNotBlank() } ?: guessMimeFromName(safeName)
+                                val copied = context.contentResolver.openInputStream(fileUri)?.use { input ->
+                                    outFile.outputStream().use { output ->
+                                        input.copyTo(output)
+                                    }
+                                    true
+                                } ?: false
+                                if (!copied) {
+                                    outFile.delete()
+                                    return@runCatching
+                                }
+                                val entity = DocumentEntity(
+                                    id = UUID.randomUUID().toString(),
+                                    workspaceId = workspaceId,
+                                    fileName = safeName,
+                                    relativePath = safeName,
+                                    mimeType = mime,
+                                    extension = outFile.extension.lowercase(),
+                                    sizeBytes = outFile.length(),
+                                    importedAt = System.currentTimeMillis(),
+                                    isGeneratedByAi = false,
+                                )
+                                documentDao.upsert(entity)
+                                imported.add(entity)
+                            }
+                        }
                     }
                 }
             }

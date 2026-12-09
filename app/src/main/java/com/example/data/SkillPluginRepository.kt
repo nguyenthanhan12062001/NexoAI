@@ -213,7 +213,9 @@ class SkillPluginRepository(
         isBuiltIn: Boolean = false,
     ): PluginEntity {
         val existing = id?.takeIf { it.isNotBlank() }?.let { pluginDao.getById(it) }
-        val normalizedMethod = method.trim().uppercase().let { if (it == "POST") "POST" else "GET" }
+        val normalizedMethod = method.trim().uppercase().let {
+            if (it in setOf("GET", "POST", "PUT", "PATCH", "DELETE")) it else "GET"
+        }
         val entity = PluginEntity(
             id = existing?.id ?: "plugin_${UUID.randomUUID().toString().take(8)}",
             name = name.trim(),

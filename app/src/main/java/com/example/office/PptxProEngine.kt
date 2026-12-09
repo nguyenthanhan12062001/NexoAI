@@ -2,6 +2,16 @@ package com.example.office
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.text.TextUtils
+import org.w3c.dom.Document
 import org.w3c.dom.Element
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -10,6 +20,10 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.transform.OutputKeys
+import javax.xml.transform.TransformerFactory
+import javax.xml.transform.dom.DOMSource
+import javax.xml.transform.stream.StreamResult
 
 data class PptxTheme(
     val id: String,
@@ -1675,6 +1689,628 @@ object PptxProEngine {
             values = vals,
         )
     }.getOrNull()
+
+    private sealed class SlideArchiveSlot {
+        data class Existing(
+            val origSlideNum: Int,
+            val slideBytes: ByteArray,
+            val relsBytes: ByteArray?,
+        ) : SlideArchiveSlot()
+
+        data class Fresh(
+            val markdownBlock: String,
+        ) : SlideArchiveSlot()
+    }
+
+    fun addOrUpdateSlide(
+        pptxFile: File,
+        slideMarkdown: String,
+        insertAt: Int = -1,
+        replaceSlideNumber: Int? = null,
+        themeId: String? = null,
+        footerLabel: String = "NexoAI Presentation",
+        workspaceDir: File? = null,
+    ): Int {
+        val cleanMd = slideMarkdown.trim().removePrefix("---").removeSuffix("---").trim()
+        require(cleanMd.isNotEmpty()) { "Nội dung markdown của slide không được rỗng." }
+        require(pptxFile.exists() && pptxFile.isFile) { "Không tìm thấy tệp PPTX: ${pptxFile.name}" }
+
+        val entries = readZipEntries(pptxFile)
+        val existingNums = sortedSlideNumbers(entries)
+        require(existingNums.isNotEmpty()) { "Tệp PPTX không có slide nào để cập nhật." }
+
+        val slots = existingNums.map<Int, SlideArchiveSlot> { num ->
+            SlideArchiveSlot.Existing(
+                origSlideNum = num,
+                slideBytes = entries.getValue("ppt/slides/slide$num.xml"),
+                relsBytes = entries["ppt/slides/_rels/slide$num.xml.rels"],
+            )
+        }.toMutableList()
+
+        if (replaceSlideNumber != null) {
+            require(replaceSlideNumber in 1..slots.size) {
+                "Số slide cần thay ($replaceSlideNumber) ngoài phạm vi 1..${slots.size}."
+            }
+            slots[replaceSlideNumber - 1] = SlideArchiveSlot.Fresh(cleanMd)
+        } else {
+            val idx = if (insertAt <= 0 || insertAt > slots.size) slots.size else insertAt - 1
+            slots.add(idx, SlideArchiveSlot.Fresh(cleanMd))
+        }
+
+        val resolvedThemeId = themeId?.lowercase()?.takeIf { it in THEMES }
+            ?: runCatching { parsePptxForPreview(pptxFile).firstOrNull()?.themeId }.getOrNull()
+            ?: "navy"
+
+        return rebuildPptxArchiveWithSlots(
+            pptxFile = pptxFile,
+            entries = entries,
+            slots = slots,
+            theme = THEMES.getValue(resolvedThemeId),
+            footerLabel = footerLabel,
+            workspaceDir = workspaceDir,
+        )
+    }
+
+    fun deleteSlide(pptxFile: File, slideNumber: Int): Int {
+        require(pptxFile.exists() && pptxFile.isFile) { "Không tìm thấy tệp PPTX: ${pptxFile.name}" }
+        val entries = readZipEntries(pptxFile)
+        val existingNums = sortedSlideNumbers(entries)
+        require(slideNumber in 1..existingNums.size) {
+            "Số slide cần xóa ($slideNumber) ngoài phạm vi 1..${existingNums.size}."
+        }
+        require(existingNums.size > 1) { "Không thể xóa slide cuối cùng của bài thuyết trình." }
+
+        val slots = existingNums.mapIndexedNotNull { idx, num ->
+            if (idx + 1 == slideNumber) null
+            else SlideArchiveSlot.Existing(
+                origSlideNum = num,
+                slideBytes = entries.getValue("ppt/slides/slide$num.xml"),
+                relsBytes = entries["ppt/slides/_rels/slide$num.xml.rels"],
+            )
+        }
+        return rebuildPptxArchiveWithSlots(
+            pptxFile = pptxFile,
+            entries = entries,
+            slots = slots,
+            theme = THEMES.getValue("navy"),
+            footerLabel = "NexoAI Presentation",
+            workspaceDir = pptxFile.parentFile,
+        )
+    }
+
+    fun renderSlidesToPng(
+        pptxFile: File,
+        outDir: File,
+        prefix: String = "slide",
+        widthPx: Int = 1280,
+        startSlide: Int = 1,
+        endSlide: Int = Int.MAX_VALUE,
+    ): List<File> {
+        require(pptxFile.exists() && pptxFile.isFile) { "Không tìm thấy tệp PPTX: ${pptxFile.name}" }
+        val cards = parsePptxForPreview(pptxFile)
+            .filter { it.slideNumber in startSlide..endSlide }
+        require(cards.isNotEmpty()) { "Không có slide nào phù hợp để xuất PNG." }
+        outDir.mkdirs()
+
+        val w = widthPx.coerceIn(640, 1920)
+        val h = (w * 9) / 16
+        val safePrefix = prefix.replace(Regex("""[^A-Za-z0-9._-]"""), "_").ifBlank { "slide" }
+        val totalSlides = cards.maxOf { it.slideNumber }
+        val generated = mutableListOf<File>()
+
+        for (card in cards) {
+            val outFile = File(outDir, "${safePrefix}_${card.slideNumber}.png")
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            try {
+                drawSlideCardToCanvas(Canvas(bmp), card, totalSlides, w.toFloat(), h.toFloat())
+                outFile.outputStream().buffered().use { os ->
+                    bmp.compress(Bitmap.CompressFormat.PNG, 95, os)
+                }
+                generated.add(outFile)
+            } finally {
+                bmp.recycle()
+            }
+        }
+        return generated
+    }
+
+    private fun drawSlideCardToCanvas(
+        canvas: Canvas,
+        card: SlidePreviewCard,
+        totalSlides: Int,
+        w: Float,
+        h: Float,
+    ) {
+        val theme = THEMES[card.themeId] ?: THEMES.getValue("navy")
+        val scale = w / 1280f
+        fun dp(v: Float): Float = v * scale
+        fun hex(s: String): Int = Color.parseColor("#${s.removePrefix("#").take(6)}")
+
+        val isDarkCover = card.layoutHint == "cover" || card.layoutHint == "section"
+        canvas.drawColor(hex(if (isDarkCover) theme.coverBgHex else theme.bgHex))
+
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = dp(2f)
+        }
+        val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        }
+        val bodyPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        }
+
+        fun drawTextBox(
+            text: String,
+            x: Float,
+            y: Float,
+            boxW: Float,
+            maxLines: Int,
+            tp: TextPaint,
+            align: Layout.Alignment = Layout.Alignment.ALIGN_NORMAL,
+        ): Float {
+            if (text.isBlank()) return y
+            val layout = StaticLayout.Builder.obtain(text, 0, text.length, tp, boxW.toInt().coerceAtLeast(16))
+                .setAlignment(align)
+                .setMaxLines(maxLines)
+                .setEllipsize(TextUtils.TruncateAt.END)
+                .setLineSpacing(dp(4f), 1.05f)
+                .build()
+            canvas.save()
+            canvas.translate(x, y)
+            layout.draw(canvas)
+            canvas.restore()
+            return y + layout.height
+        }
+
+        if (card.layoutHint == "cover") {
+            fillPaint.color = hex(theme.accentHex)
+            fillPaint.alpha = 46
+            canvas.drawCircle(w * 0.88f, h * 0.16f, dp(230f), fillPaint)
+            fillPaint.alpha = 255
+            canvas.drawRect(0f, 0f, dp(28f), h, fillPaint)
+
+            titlePaint.color = hex(theme.coverTitleHex)
+            titlePaint.textSize = dp(52f)
+            val titleBottom = drawTextBox(card.title, dp(110f), dp(170f), w - dp(220f), 3, titlePaint)
+            fillPaint.color = hex(theme.accentHex)
+            canvas.drawRoundRect(RectF(dp(110f), titleBottom + dp(20f), dp(340f), titleBottom + dp(28f)), dp(4f), dp(4f), fillPaint)
+
+            if (card.subtitle.isNotBlank()) {
+                bodyPaint.color = hex(theme.accentSoftHex)
+                bodyPaint.textSize = dp(26f)
+                drawTextBox(card.subtitle, dp(110f), titleBottom + dp(52f), w - dp(220f), 3, bodyPaint)
+            }
+            bodyPaint.color = hex(theme.mutedHex)
+            bodyPaint.textSize = dp(16f)
+            drawTextBox("NexoAI  •  ${card.slideNumber} / $totalSlides", dp(110f), h - dp(54f), w - dp(220f), 1, bodyPaint)
+            return
+        }
+
+        if (card.layoutHint == "section") {
+            fillPaint.color = hex(theme.accentHex)
+            canvas.drawRoundRect(RectF(dp(110f), dp(165f), dp(225f), dp(230f)), dp(12f), dp(12f), fillPaint)
+            titlePaint.color = Color.WHITE
+            titlePaint.textSize = dp(30f)
+            drawTextBox(card.subtitle.ifBlank { "%02d".format(card.slideNumber) }, dp(110f), dp(178f), dp(115f), 1, titlePaint, Layout.Alignment.ALIGN_CENTER)
+
+            titlePaint.color = hex(theme.coverTitleHex)
+            titlePaint.textSize = dp(48f)
+            val endY = drawTextBox(card.title, dp(110f), dp(260f), w - dp(220f), 2, titlePaint)
+            if (card.bullets.isNotEmpty()) {
+                bodyPaint.color = hex(theme.accentSoftHex)
+                bodyPaint.textSize = dp(24f)
+                drawTextBox(card.bullets.joinToString("\n"), dp(110f), endY + dp(22f), w - dp(220f), 3, bodyPaint)
+            }
+            return
+        }
+
+        // Standard top accent + title
+        fillPaint.color = hex(theme.accentHex)
+        canvas.drawRect(0f, 0f, w, dp(12f), fillPaint)
+        titlePaint.color = hex(theme.titleHex)
+        titlePaint.textSize = dp(34f)
+        val afterTitle = drawTextBox(card.title, dp(64f), dp(34f), w - dp(128f), 2, titlePaint)
+        var bodyTop = afterTitle + dp(10f)
+        if (card.subtitle.isNotBlank()) {
+            bodyPaint.color = hex(theme.mutedHex)
+            bodyPaint.textSize = dp(20f)
+            bodyTop = drawTextBox(card.subtitle, dp(64f), bodyTop, w - dp(128f), 1, bodyPaint) + dp(14f)
+        } else {
+            bodyTop += dp(10f)
+        }
+        val bodyBottom = h - dp(56f)
+
+        when {
+            card.layoutHint == "table" && card.tableRows.isNotEmpty() -> {
+                val rows = card.tableRows.take(8)
+                val cols = (rows.maxOfOrNull { it.size } ?: 1).coerceAtLeast(1)
+                val tableW = w - dp(128f)
+                val colW = tableW / cols
+                val rowH = ((bodyBottom - bodyTop) / rows.size).coerceIn(dp(38f), dp(68f))
+                rows.forEachIndexed { rIdx, rVals ->
+                    val ry = bodyTop + rIdx * rowH
+                    fillPaint.color = when {
+                        rIdx == 0 -> hex(theme.accentHex)
+                        rIdx % 2 == 1 -> hex(theme.cardFillHex)
+                        else -> hex(theme.accentSoftHex)
+                    }
+                    canvas.drawRect(dp(64f), ry, dp(64f) + tableW, ry + rowH, fillPaint)
+                    strokePaint.color = hex(theme.cardBorderHex)
+                    canvas.drawRect(dp(64f), ry, dp(64f) + tableW, ry + rowH, strokePaint)
+                    val tp = if (rIdx == 0) titlePaint else bodyPaint
+                    tp.color = if (rIdx == 0) Color.WHITE else hex(theme.bodyHex)
+                    tp.textSize = dp(18f)
+                    for (c in 0 until cols) {
+                        val cx = dp(64f) + c * colW
+                        drawTextBox(rVals.getOrElse(c) { "" }, cx + dp(10f), ry + dp(8f), colW - dp(20f), 2, tp)
+                    }
+                }
+            }
+
+            card.layoutHint == "kpi" && card.kpis.isNotEmpty() -> {
+                val kpis = card.kpis.take(4)
+                val gap = dp(22f)
+                val cardW = (w - dp(128f) - gap * (kpis.size - 1)) / kpis.size
+                val kpiH = dp(220f)
+                kpis.forEachIndexed { idx, (kVal, kLbl) ->
+                    val kx = dp(64f) + idx * (cardW + gap)
+                    val accent = hex(if (idx % 2 == 0) theme.accentHex else theme.secondaryAccentHex)
+                    fillPaint.color = hex(theme.cardFillHex)
+                    canvas.drawRoundRect(RectF(kx, bodyTop, kx + cardW, bodyTop + kpiH), dp(14f), dp(14f), fillPaint)
+                    strokePaint.color = hex(theme.cardBorderHex)
+                    canvas.drawRoundRect(RectF(kx, bodyTop, kx + cardW, bodyTop + kpiH), dp(14f), dp(14f), strokePaint)
+                    fillPaint.color = accent
+                    canvas.drawRect(kx, bodyTop, kx + cardW, bodyTop + dp(10f), fillPaint)
+
+                    titlePaint.color = accent
+                    titlePaint.textSize = dp(40f)
+                    drawTextBox(kVal, kx + dp(16f), bodyTop + dp(46f), cardW - dp(32f), 2, titlePaint, Layout.Alignment.ALIGN_CENTER)
+                    bodyPaint.color = hex(theme.bodyHex)
+                    bodyPaint.textSize = dp(19f)
+                    drawTextBox(kLbl, kx + dp(16f), bodyTop + dp(138f), cardW - dp(32f), 2, bodyPaint, Layout.Alignment.ALIGN_CENTER)
+                }
+                if (card.bullets.isNotEmpty()) {
+                    bodyPaint.color = hex(theme.bodyHex)
+                    bodyPaint.textSize = dp(20f)
+                    drawTextBox(card.bullets.joinToString("\n") { "• $it" }, dp(64f), bodyTop + kpiH + dp(28f), w - dp(128f), 5, bodyPaint)
+                }
+            }
+
+            card.layoutHint == "chart" && card.chartData != null -> {
+                val chart = card.chartData
+                val hasInsights = card.rightBullets.isNotEmpty()
+                val chartRect = RectF(dp(64f), bodyTop, if (hasInsights) w * 0.63f else w - dp(64f), bodyBottom)
+                fillPaint.color = hex(theme.cardFillHex)
+                canvas.drawRoundRect(chartRect, dp(14f), dp(14f), fillPaint)
+                strokePaint.color = hex(theme.cardBorderHex)
+                canvas.drawRoundRect(chartRect, dp(14f), dp(14f), strokePaint)
+
+                val maxVal = chart.values.maxOrNull()?.takeIf { it > 0.0 } ?: 1.0
+                val n = chart.values.size.coerceAtLeast(1)
+                val pad = dp(44f)
+                val plotW = (chartRect.width() - pad * 2f).coerceAtLeast(40f)
+                val plotH = (chartRect.height() - pad * 2.2f).coerceAtLeast(40f)
+                val barSlot = plotW / n
+                val barW = (barSlot * 0.58f).coerceAtLeast(dp(12f))
+                val palette = listOf(theme.accentHex, theme.secondaryAccentHex, "D97706", "7C3AED", "DC2626")
+                chart.values.forEachIndexed { idx, v ->
+                    val bh = ((v / maxVal).toFloat().coerceIn(0f, 1f)) * plotH
+                    val bx = chartRect.left + pad + idx * barSlot + (barSlot - barW) / 2f
+                    val by = chartRect.bottom - pad - bh
+                    fillPaint.color = hex(palette[idx % palette.size])
+                    canvas.drawRoundRect(RectF(bx, by, bx + barW, chartRect.bottom - pad), dp(6f), dp(6f), fillPaint)
+                    bodyPaint.color = hex(theme.mutedHex)
+                    bodyPaint.textSize = dp(13f)
+                    drawTextBox(chart.categories.getOrElse(idx) { "" }, bx - dp(6f), chartRect.bottom - pad + dp(8f), barW + dp(12f), 1, bodyPaint, Layout.Alignment.ALIGN_CENTER)
+                }
+                if (hasInsights) {
+                    val insRect = RectF(w * 0.65f, bodyTop, w - dp(64f), bodyBottom)
+                    fillPaint.color = hex(theme.accentSoftHex)
+                    canvas.drawRoundRect(insRect, dp(14f), dp(14f), fillPaint)
+                    bodyPaint.color = hex(theme.titleHex)
+                    bodyPaint.textSize = dp(19f)
+                    drawTextBox(card.rightBullets.joinToString("\n") { "• $it" }, insRect.left + dp(20f), insRect.top + dp(24f), insRect.width() - dp(40f), 12, bodyPaint)
+                }
+            }
+
+            card.layoutHint == "two_col" -> {
+                val gap = dp(24f)
+                val colW = (w - dp(128f) - gap) / 2f
+                listOf(card.bullets to theme.accentHex, card.rightBullets to theme.secondaryAccentHex).forEachIndexed { idx, (lines, accentHex) ->
+                    val cx = dp(64f) + idx * (colW + gap)
+                    fillPaint.color = hex(theme.cardFillHex)
+                    canvas.drawRoundRect(RectF(cx, bodyTop, cx + colW, bodyBottom), dp(14f), dp(14f), fillPaint)
+                    strokePaint.color = hex(theme.cardBorderHex)
+                    canvas.drawRoundRect(RectF(cx, bodyTop, cx + colW, bodyBottom), dp(14f), dp(14f), strokePaint)
+                    fillPaint.color = hex(accentHex)
+                    canvas.drawRect(cx, bodyTop, cx + colW, bodyTop + dp(9f), fillPaint)
+                    bodyPaint.color = hex(theme.bodyHex)
+                    bodyPaint.textSize = dp(20f)
+                    drawTextBox(lines.joinToString("\n") { "• $it" }, cx + dp(24f), bodyTop + dp(28f), colW - dp(48f), 13, bodyPaint)
+                }
+            }
+
+            card.layoutHint == "bento" && card.bentoCards.isNotEmpty() -> {
+                val bCards = card.bentoCards.take(4)
+                val cols = if (bCards.size <= 3) bCards.size else 2
+                val rows = if (bCards.size <= 3) 1 else 2
+                val gap = dp(20f)
+                val cw = (w - dp(128f) - gap * (cols - 1)) / cols
+                val ch = (bodyBottom - bodyTop - gap * (rows - 1)) / rows
+                bCards.forEachIndexed { idx, bc ->
+                    val c = idx % cols
+                    val r = idx / cols
+                    val bx = dp(64f) + c * (cw + gap)
+                    val by = bodyTop + r * (ch + gap)
+                    val acc = hex(if (idx % 2 == 0) theme.accentHex else theme.secondaryAccentHex)
+                    fillPaint.color = hex(theme.cardFillHex)
+                    canvas.drawRoundRect(RectF(bx, by, bx + cw, by + ch), dp(12f), dp(12f), fillPaint)
+                    strokePaint.color = hex(theme.cardBorderHex)
+                    canvas.drawRoundRect(RectF(bx, by, bx + cw, by + ch), dp(12f), dp(12f), strokePaint)
+                    titlePaint.color = acc
+                    titlePaint.textSize = dp(22f)
+                    val bTextY = drawTextBox(bc.title, bx + dp(18f), by + dp(18f), cw - dp(36f), 1, titlePaint)
+                    bodyPaint.color = hex(theme.bodyHex)
+                    bodyPaint.textSize = dp(17f)
+                    drawTextBox(bc.bullets.joinToString("\n") { "• $it" }, bx + dp(18f), bTextY + dp(8f), cw - dp(36f), 6, bodyPaint)
+                }
+            }
+
+            else -> {
+                val cardRect = RectF(dp(64f), bodyTop, w - dp(64f), bodyBottom)
+                fillPaint.color = hex(theme.cardFillHex)
+                canvas.drawRoundRect(cardRect, dp(14f), dp(14f), fillPaint)
+                strokePaint.color = hex(theme.cardBorderHex)
+                canvas.drawRoundRect(cardRect, dp(14f), dp(14f), strokePaint)
+                fillPaint.color = hex(theme.accentHex)
+                canvas.drawRect(cardRect.left, cardRect.top, cardRect.left + dp(10f), cardRect.bottom, fillPaint)
+                bodyPaint.color = hex(theme.bodyHex)
+                bodyPaint.textSize = dp(23f)
+                drawTextBox(card.bullets.joinToString("\n") { "• $it" }, cardRect.left + dp(34f), cardRect.top + dp(28f), cardRect.width() - dp(68f), 12, bodyPaint)
+            }
+        }
+
+        bodyPaint.color = hex(theme.mutedHex)
+        bodyPaint.textSize = dp(15f)
+        drawTextBox("NexoAI  •  ${card.slideNumber} / $totalSlides", dp(64f), h - dp(42f), w - dp(128f), 1, bodyPaint, Layout.Alignment.ALIGN_OPPOSITE)
+    }
+
+    private fun readZipEntries(file: File): LinkedHashMap<String, ByteArray> {
+        val entries = LinkedHashMap<String, ByteArray>()
+        ZipInputStream(file.inputStream().buffered()).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory) entries[entry.name] = zis.readBytes()
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        return entries
+    }
+
+    private fun sortedSlideNumbers(entries: Map<String, ByteArray>): List<Int> =
+        entries.keys
+            .filter { it.matches(Regex("""ppt/slides/slide\d+\.xml""")) }
+            .mapNotNull { it.removePrefix("ppt/slides/slide").removeSuffix(".xml").toIntOrNull() }
+            .sorted()
+
+    private fun rebuildPptxArchiveWithSlots(
+        pptxFile: File,
+        entries: LinkedHashMap<String, ByteArray>,
+        slots: List<SlideArchiveSlot>,
+        theme: PptxTheme,
+        footerLabel: String,
+        workspaceDir: File?,
+    ): Int {
+        val mediaRoot = workspaceDir ?: pptxFile.parentFile
+        var maxChartNum = entries.keys.mapNotNull {
+            Regex("""ppt/charts/chart(\d+)\.xml""").matchEntire(it)?.groupValues?.get(1)?.toIntOrNull()
+        }.maxOrNull() ?: 0
+        var maxNotesNum = entries.keys.mapNotNull {
+            Regex("""ppt/notesSlides/notesSlide(\d+)\.xml""").matchEntire(it)?.groupValues?.get(1)?.toIntOrNull()
+        }.maxOrNull() ?: 0
+
+        entries.keys.toList().forEach { k ->
+            if (k.matches(Regex("""ppt/slides/slide\d+\.xml""")) || k.matches(Regex("""ppt/slides/_rels/slide\d+\.xml\.rels"""))) {
+                entries.remove(k)
+            }
+        }
+
+        val origToNew = HashMap<Int, Int>()
+        val newImgExts = HashSet<String>()
+        val newOverrides = mutableListOf<Pair<String, String>>()
+        val total = slots.size
+
+        slots.forEachIndexed { idx, slot ->
+            val newNum = idx + 1
+            when (slot) {
+                is SlideArchiveSlot.Existing -> {
+                    origToNew[slot.origSlideNum] = newNum
+                    entries["ppt/slides/slide$newNum.xml"] = slot.slideBytes
+                    if (slot.relsBytes != null) {
+                        entries["ppt/slides/_rels/slide$newNum.xml.rels"] = slot.relsBytes
+                    }
+                }
+                is SlideArchiveSlot.Fresh -> {
+                    val layout = parseSlideBlock(idx, total, slot.markdownBlock, footerLabel)
+                    var imgPayload: PptxImagePayload? = null
+                    var chartRelId: String? = null
+                    val slideRels = StringBuilder()
+
+                    if (layout is SlideLayout.ImageSlide) {
+                        val imgFile = resolveWorkspaceImage(mediaRoot, layout.imagePath)
+                        if (imgFile != null) {
+                            imgPayload = decodePptxImage(imgFile)
+                            if (imgPayload != null) {
+                                val mediaName = "slide_${newNum}_${System.currentTimeMillis()}.${imgPayload.ext}"
+                                entries["ppt/media/$mediaName"] = imgPayload.bytes
+                                slideRels.append("""<Relationship Id="rIdImg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/$mediaName"/>""")
+                                newImgExts.add(imgPayload.ext)
+                            }
+                        }
+                    }
+                    if (layout is SlideLayout.ChartSlide) {
+                        val cNum = ++maxChartNum
+                        chartRelId = "rIdChart1"
+                        entries["ppt/charts/chart$cNum.xml"] = buildSlideChartXml(layout, theme).toByteArray(Charsets.UTF_8)
+                        newOverrides.add("/ppt/charts/chart$cNum.xml" to "application/vnd.openxmlformats-officedocument.drawingml.chart+xml")
+                        slideRels.append("""<Relationship Id="$chartRelId" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart$cNum.xml"/>""")
+                    }
+                    if (layout.notes.isNotBlank()) {
+                        val nNum = ++maxNotesNum
+                        entries["ppt/notesSlides/notesSlide$nNum.xml"] = buildNotesSlideXml(layout.notes).toByteArray(Charsets.UTF_8)
+                        entries["ppt/notesSlides/_rels/notesSlide$nNum.xml.rels"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="../slides/slide$newNum.xml"/>
+</Relationships>""".toByteArray(Charsets.UTF_8)
+                        newOverrides.add("/ppt/notesSlides/notesSlide$nNum.xml" to "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml")
+                        slideRels.append("""<Relationship Id="rIdNotes1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide$nNum.xml"/>""")
+                    }
+                    if (slideRels.isNotEmpty()) {
+                        entries["ppt/slides/_rels/slide$newNum.xml.rels"] = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  $slideRels
+</Relationships>""".toByteArray(Charsets.UTF_8)
+                    }
+                    entries["ppt/slides/slide$newNum.xml"] = renderSlideXml(
+                        num = newNum,
+                        total = total,
+                        layout = layout,
+                        t = theme,
+                        footerLabel = footerLabel,
+                        slideImage = imgPayload,
+                        chartRelId = chartRelId,
+                    ).toByteArray(Charsets.UTF_8)
+                }
+            }
+        }
+
+        // Remap notesSlide rels that point to renumbered existing slides
+        entries.keys.filter { it.matches(Regex("""ppt/notesSlides/_rels/notesSlide\d+\.xml\.rels""")) }.forEach { nrPath ->
+            val xml = entries[nrPath]?.toString(Charsets.UTF_8) ?: return@forEach
+            val updated = Regex("""Target="\.\./slides/slide(\d+)\.xml"""").replace(xml) { m ->
+                val oldN = m.groupValues[1].toIntOrNull() ?: return@replace m.value
+                val mapped = origToNew[oldN] ?: oldN
+                """Target="../slides/slide$mapped.xml""""
+            }
+            entries[nrPath] = updated.toByteArray(Charsets.UTF_8)
+        }
+
+        val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+        val presRelsBytes = entries["ppt/_rels/presentation.xml.rels"]
+            ?: """<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>""".toByteArray()
+        val presRelsDoc = factory.newDocumentBuilder().parse(ByteArrayInputStream(presRelsBytes))
+        val presRelsRoot = presRelsDoc.documentElement
+        val relList = presRelsDoc.getElementsByTagNameNS("*", "Relationship")
+        val nonSlideRelIds = HashSet<String>()
+        val toRemoveRels = mutableListOf<Element>()
+        for (i in 0 until relList.length) {
+            val el = relList.item(i) as? Element ?: continue
+            val type = el.getAttribute("Type")
+            val target = el.getAttribute("Target")
+            if (type.endsWith("/slide") || target.startsWith("slides/slide")) {
+                toRemoveRels.add(el)
+            } else {
+                nonSlideRelIds.add(el.getAttribute("Id"))
+            }
+        }
+        toRemoveRels.forEach { presRelsRoot.removeChild(it) }
+
+        val assignedSlideRelIds = mutableListOf<String>()
+        var nextRidNum = 1
+        for (num in 1..total) {
+            while ("rId$nextRidNum" in nonSlideRelIds) nextRidNum++
+            val rid = "rId$nextRidNum"
+            nextRidNum++
+            assignedSlideRelIds.add(rid)
+            val relEl = presRelsDoc.createElementNS(presRelsRoot.namespaceURI, "Relationship")
+            relEl.setAttribute("Id", rid)
+            relEl.setAttribute("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide")
+            relEl.setAttribute("Target", "slides/slide$num.xml")
+            presRelsRoot.appendChild(relEl)
+        }
+        entries["ppt/_rels/presentation.xml.rels"] = serializeXmlDoc(presRelsDoc)
+
+        val presBytes = entries["ppt/presentation.xml"]
+            ?: throw IllegalStateException("Tệp PPTX thiếu ppt/presentation.xml")
+        val presDoc = factory.newDocumentBuilder().parse(ByteArrayInputStream(presBytes))
+        val pNs = presDoc.documentElement.namespaceURI ?: "http://schemas.openxmlformats.org/presentationml/2006/main"
+        val rNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        var sldIdLstEl = presDoc.getElementsByTagNameNS("*", "sldIdLst").item(0) as? Element
+        if (sldIdLstEl == null) {
+            sldIdLstEl = presDoc.createElementNS(pNs, "p:sldIdLst")
+            presDoc.documentElement.appendChild(sldIdLstEl)
+        } else {
+            while (sldIdLstEl.firstChild != null) sldIdLstEl.removeChild(sldIdLstEl.firstChild)
+        }
+        assignedSlideRelIds.forEachIndexed { idx, rid ->
+            val sldId = presDoc.createElementNS(pNs, "p:sldId")
+            sldId.setAttribute("id", (256 + idx).toString())
+            sldId.setAttributeNS(rNs, "r:id", rid)
+            sldIdLstEl.appendChild(sldId)
+        }
+        entries["ppt/presentation.xml"] = serializeXmlDoc(presDoc)
+
+        entries["[Content_Types].xml"]?.let { ctBytes ->
+            val ctDoc = factory.newDocumentBuilder().parse(ByteArrayInputStream(ctBytes))
+            val ctRoot = ctDoc.documentElement
+            val ctNs = ctRoot.namespaceURI
+            val existingExts = HashSet<String>()
+            val defaults = ctDoc.getElementsByTagNameNS("*", "Default")
+            for (i in 0 until defaults.length) {
+                (defaults.item(i) as? Element)?.getAttribute("Extension")?.lowercase()?.let { existingExts.add(it) }
+            }
+            newImgExts.filter { it.lowercase() !in existingExts }.forEach { ext ->
+                val d = ctDoc.createElementNS(ctNs, "Default")
+                d.setAttribute("Extension", ext)
+                d.setAttribute("ContentType", if (ext == "png") "image/png" else "image/jpeg")
+                ctRoot.appendChild(d)
+            }
+            val ovs = ctDoc.getElementsByTagNameNS("*", "Override")
+            val rmOvs = mutableListOf<Element>()
+            val existingParts = HashSet<String>()
+            for (i in 0 until ovs.length) {
+                val el = ovs.item(i) as? Element ?: continue
+                val pn = el.getAttribute("PartName")
+                if (pn.matches(Regex("""/ppt/slides/slide\d+\.xml"""))) {
+                    rmOvs.add(el)
+                } else {
+                    existingParts.add(pn)
+                }
+            }
+            rmOvs.forEach { ctRoot.removeChild(it) }
+            for (num in 1..total) {
+                val ov = ctDoc.createElementNS(ctNs, "Override")
+                ov.setAttribute("PartName", "/ppt/slides/slide$num.xml")
+                ov.setAttribute("ContentType", "application/vnd.openxmlformats-officedocument.presentationml.slide+xml")
+                ctRoot.appendChild(ov)
+            }
+            newOverrides.forEach { (partName, contentType) ->
+                if (partName !in existingParts) {
+                    val ov = ctDoc.createElementNS(ctNs, "Override")
+                    ov.setAttribute("PartName", partName)
+                    ov.setAttribute("ContentType", contentType)
+                    ctRoot.appendChild(ov)
+                    existingParts.add(partName)
+                }
+            }
+            entries["[Content_Types].xml"] = serializeXmlDoc(ctDoc)
+        }
+
+        writeZip(pptxFile, entries)
+        return total
+    }
+
+    private fun serializeXmlDoc(doc: Document): ByteArray {
+        val out = ByteArrayOutputStream()
+        TransformerFactory.newInstance().newTransformer().apply {
+            setOutputProperty(OutputKeys.ENCODING, "UTF-8")
+            setOutputProperty(OutputKeys.STANDALONE, "yes")
+        }.transform(DOMSource(doc), StreamResult(out))
+        return out.toByteArray()
+    }
 
     private fun writeZip(file: File, entries: Map<String, ByteArray>) {
         file.parentFile?.mkdirs()

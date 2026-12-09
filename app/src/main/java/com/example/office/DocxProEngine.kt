@@ -1172,10 +1172,50 @@ object DocxProEngine {
         return generated
     }
 
-    private fun replacePlaceholdersInWordXml(xmlBytes: ByteArray, replacements: Map<String, String>): ByteArray {
+    fun fillTemplate(
+        templateDocx: File,
+        outFile: File,
+        values: Map<String, String>,
+    ): Int {
+        if (values.isEmpty()) throw IllegalArgumentException("Template replacement values map cannot be empty.")
+        val replacements = LinkedHashMap<String, String>(values.size * 3)
+        for ((rawKey, valStr) in values) {
+            val k = rawKey.trim()
+            if (k.isEmpty()) continue
+            replacements["{{$k}}"] = valStr
+            replacements["{$k}"] = valStr
+            replacements["[$k]"] = valStr
+        }
+        val baseEntries = readZip(templateDocx)
+        val xmlTargets = baseEntries.keys.filter {
+            it == "word/document.xml" || it.matches(Regex("""word/(header|footer)\d+\.xml"""))
+        }
+        var totalHits = 0
+        val outEntries = LinkedHashMap<String, ByteArray>(baseEntries.size)
+        for ((k, v) in baseEntries) {
+            if (k in xmlTargets) {
+                val (updated, hits) = replacePlaceholdersInWordXmlCounted(v, replacements)
+                outEntries[k] = updated
+                totalHits += hits
+            } else {
+                outEntries[k] = v
+            }
+        }
+        writeZip(outFile, outEntries)
+        return totalHits
+    }
+
+    private fun replacePlaceholdersInWordXml(xmlBytes: ByteArray, replacements: Map<String, String>): ByteArray =
+        replacePlaceholdersInWordXmlCounted(xmlBytes, replacements).first
+
+    private fun replacePlaceholdersInWordXmlCounted(
+        xmlBytes: ByteArray,
+        replacements: Map<String, String>,
+    ): Pair<ByteArray, Int> {
         val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
         val doc: Document = factory.newDocumentBuilder().parse(ByteArrayInputStream(xmlBytes))
         val paragraphs = doc.getElementsByTagNameNS("*", "p")
+        var totalHits = 0
         for (i in 0 until paragraphs.length) {
             val p = paragraphs.item(i) as? Element ?: continue
             val tNodes = (0 until p.getElementsByTagNameNS("*", "t").length).mapNotNull {
@@ -1185,25 +1225,28 @@ object DocxProEngine {
             val combined = tNodes.joinToString("") { it.textContent.orEmpty() }
             if (replacements.keys.none { combined.contains(it, ignoreCase = false) }) continue
 
-            var perRunHit = false
             for (t in tNodes) {
                 var text = t.textContent ?: continue
                 var changed = false
                 for ((k, v) in replacements) {
                     if (text.contains(k)) {
+                        totalHits += text.split(k).size - 1
                         text = text.replace(k, v)
                         changed = true
                     }
                 }
                 if (changed) {
                     t.textContent = text
-                    perRunHit = true
                 }
             }
-            if (!perRunHit) {
-                var replaced = combined
+            val afterPerRun = tNodes.joinToString("") { it.textContent.orEmpty() }
+            if (replacements.keys.any { afterPerRun.contains(it, ignoreCase = false) }) {
+                var replaced = afterPerRun
                 for ((k, v) in replacements) {
-                    replaced = replaced.replace(k, v)
+                    if (replaced.contains(k)) {
+                        totalHits += replaced.split(k).size - 1
+                        replaced = replaced.replace(k, v)
+                    }
                 }
                 tNodes.first().textContent = replaced
                 tNodes.drop(1).forEach { it.textContent = "" }
@@ -1215,7 +1258,7 @@ object DocxProEngine {
         }
         val out = ByteArrayOutputStream()
         transformer.transform(DOMSource(doc), StreamResult(out))
-        return out.toByteArray()
+        return out.toByteArray() to totalHits
     }
 
     private fun readZip(file: File): LinkedHashMap<String, ByteArray> {

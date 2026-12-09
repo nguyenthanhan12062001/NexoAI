@@ -432,6 +432,209 @@ object XlsxProEngine {
         return createWorkbookFromJsonSpec(json.encodeToString(WorkbookSpec.serializer(), spec), outFile)
     }
 
+    fun createPivotWorkbook(
+        columns: List<String>,
+        rows: List<List<String>>,
+        rowColumn: String,
+        pivotColumn: String?,
+        valueColumn: String,
+        aggOp: String = "sum",
+        outFile: File,
+        rawSheetName: String = "RawData",
+        pivotSheetName: String = "Pivot",
+        theme: String = "navy",
+        chartType: String = "bar",
+    ): XlsxAuditReport {
+        require(columns.isNotEmpty() && rows.isNotEmpty()) { "Dữ liệu nguồn rỗng, không thể tạo Pivot." }
+        val rowColIdx = columns.indexOfFirst { it.equals(rowColumn.trim(), true) }
+        require(rowColIdx >= 0) { "Không tìm thấy cột nhóm dòng '$rowColumn'. Các cột: ${columns.joinToString()}" }
+
+        val op = aggOp.trim().lowercase().ifBlank { "sum" }
+        val pivotColIdx = pivotColumn?.trim()?.takeIf { it.isNotBlank() }?.let { pc ->
+            columns.indexOfFirst { it.equals(pc, true) }.also {
+                if (it < 0) throw IllegalArgumentException("Không tìm thấy cột phân nhóm '$pc'. Các cột: ${columns.joinToString()}")
+            }
+        }
+        val valColIdx = if (valueColumn == "*" && op == "count") -1 else {
+            columns.indexOfFirst { it.equals(valueColumn.trim(), true) }.also {
+                if (it < 0) throw IllegalArgumentException("Không tìm thấy cột giá trị '$valueColumn'. Các cột: ${columns.joinToString()}")
+            }
+        }
+
+        val cleanRaw = rawSheetName.take(31).replace(Regex("""[:\\/?*\[\]]"""), "_").ifBlank { "RawData" }
+        val cleanPivot = pivotSheetName.take(31).replace(Regex("""[:\\/?*\[\]]"""), "_").ifBlank { "Pivot" }
+            .let { if (it.equals(cleanRaw, true)) "${it.take(25)}_Pivot" else it }
+
+        val rawFormats = columns.indices.map { cIdx ->
+            val nonBlank = rows.map { it.getOrElse(cIdx) { "" }.trim() }.filter { it.isNotEmpty() }
+            val nums = nonBlank.mapNotNull { it.toDoubleOrNull() }
+            when {
+                nonBlank.isNotEmpty() && nums.size == nonBlank.size ->
+                    if (nums.any { it % 1.0 != 0.0 }) "decimal" else "integer"
+                else -> "text"
+            }
+        }
+        val rawJsonRows = rows.map { row ->
+            columns.indices.map { cIdx ->
+                val raw = row.getOrElse(cIdx) { "" }
+                val dbl = raw.trim().toDoubleOrNull()
+                if (dbl != null && raw.trim().length <= 15) JsonPrimitive(dbl) else JsonPrimitive(raw)
+            }
+        }
+        val rawSheet = SheetSpec(
+            name = cleanRaw,
+            columns = columns,
+            formats = rawFormats,
+            rows = rawJsonRows,
+            freezeHeader = true,
+            autoFilter = true,
+            tabColor = "64748B",
+        )
+
+        val lastDataRow = rows.size + 1
+        val rawRef = "'${cleanRaw.replace("'", "''")}'"
+        val rowColLet = colIndexToLetters(rowColIdx)
+        val valColLet = colIndexToLetters(if (valColIdx >= 0) valColIdx else rowColIdx)
+        val rowCritRange = "$rawRef!$${rowColLet}$2:$${rowColLet}$$lastDataRow"
+        val valSumRange = "$rawRef!$${valColLet}$2:$${valColLet}$$lastDataRow"
+
+        val rowKeys = rows.map { it.getOrElse(rowColIdx) { "" }.trim() }.filter { it.isNotEmpty() }.distinct()
+        require(rowKeys.isNotEmpty()) { "Cột '$rowColumn' không có giá trị hợp lệ." }
+
+        val numFmt = if (op == "count") "integer" else "decimal"
+        val pivotStartRow = 4 // Row 1: titleBanner, Row 2: subtitle, Row 3: columns header, Row 4+: data
+
+        val pivotSpec = if (pivotColIdx != null) {
+            val pivColLet = colIndexToLetters(pivotColIdx)
+            val pivCritRange = "$rawRef!$${pivColLet}$2:$${pivColLet}$$lastDataRow"
+            val pivKeys = rows.map { it.getOrElse(pivotColIdx) { "" }.trim() }.filter { it.isNotEmpty() }.distinct()
+            val pivotCols = listOf(columns[rowColIdx]) + pivKeys + listOf("Tổng cộng")
+            val pivotFormats = listOf("text") + List(pivKeys.size + 1) { numFmt }
+            val totalColLet = colIndexToLetters(1 + pivKeys.size)
+            val firstValColLet = colIndexToLetters(1)
+            val lastValColLet = colIndexToLetters(pivKeys.size.coerceAtLeast(1))
+
+            val pivotRows = rowKeys.mapIndexed { rIdx, rKey ->
+                val rNum = pivotStartRow + rIdx
+                val cells = mutableListOf(JsonPrimitive(rKey))
+                pivKeys.forEachIndexed { pIdx, _ ->
+                    val cLet = colIndexToLetters(1 + pIdx)
+                    val formula = when (op) {
+                        "count" -> "=COUNTIFS($rowCritRange, A$rNum, $pivCritRange, ${cLet}$3)"
+                        "avg", "mean" -> "=IFERROR(AVERAGEIFS($valSumRange, $rowCritRange, A$rNum, $pivCritRange, ${cLet}$3), 0)"
+                        "min" -> "=IFERROR(MINIFS($valSumRange, $rowCritRange, A$rNum, $pivCritRange, ${cLet}$3), 0)"
+                        "max" -> "=IFERROR(MAXIFS($valSumRange, $rowCritRange, A$rNum, $pivCritRange, ${cLet}$3), 0)"
+                        else -> "=SUMIFS($valSumRange, $rowCritRange, A$rNum, $pivCritRange, ${cLet}$3)"
+                    }
+                    cells.add(JsonPrimitive(formula))
+                }
+                val rowTotalFormula = if (pivKeys.isNotEmpty()) {
+                    when (op) {
+                        "avg", "mean" -> "=IFERROR(AVERAGEIF($rowCritRange, A$rNum, $valSumRange), 0)"
+                        "min" -> "=MIN(${firstValColLet}$rNum:${lastValColLet}$rNum)"
+                        "max" -> "=MAX(${firstValColLet}$rNum:${lastValColLet}$rNum)"
+                        else -> "=SUM(${firstValColLet}$rNum:${lastValColLet}$rNum)"
+                    }
+                } else {
+                    JsonPrimitive("0").content
+                }
+                cells.add(JsonPrimitive(rowTotalFormula))
+                cells.toList()
+            }.toMutableList()
+
+            val lastPivotDataRow = pivotStartRow + rowKeys.size - 1
+            val totalRow = mutableListOf(JsonPrimitive("Tổng cộng"))
+            for (cIdx in 1..pivKeys.size + 1) {
+                val cLet = colIndexToLetters(cIdx)
+                val f = when (op) {
+                    "avg", "mean" -> "=AVERAGE(${cLet}$pivotStartRow:${cLet}$lastPivotDataRow)"
+                    "min" -> "=MIN(${cLet}$pivotStartRow:${cLet}$lastPivotDataRow)"
+                    "max" -> "=MAX(${cLet}$pivotStartRow:${cLet}$lastPivotDataRow)"
+                    else -> "=SUM(${cLet}$pivotStartRow:${cLet}$lastPivotDataRow)"
+                }
+                totalRow.add(JsonPrimitive(f))
+            }
+            pivotRows.add(totalRow)
+
+            SheetSpec(
+                name = cleanPivot,
+                columns = pivotCols,
+                formats = pivotFormats,
+                rows = pivotRows,
+                titleBanner = "Báo cáo Pivot: ${valueColumn.ifBlank { "Số lượng" }} theo ${columns[rowColIdx]} × ${columns[pivotColIdx]}",
+                subtitle = "Công thức động (${op.uppercase()}) liên kết trực tiếp tới $cleanRaw",
+                tabColor = "2563EB",
+                boldRows = listOf(pivotRows.lastIndex),
+                freezeHeader = true,
+                autoFilter = false,
+                chart = if (chartType.lowercase() != "none") {
+                    ChartSpec(
+                        type = chartType.lowercase(),
+                        title = "Tổng hợp theo ${columns[rowColIdx]}",
+                        categoriesRange = "A$pivotStartRow:A$lastPivotDataRow",
+                        valuesRange = "${totalColLet}$pivotStartRow:${totalColLet}$lastPivotDataRow",
+                        seriesName = "Tổng (${op.uppercase()})",
+                    )
+                } else null,
+            )
+        } else {
+            val metricTitle = if (op == "count") "Số lượng" else "${op.uppercase()} (${columns.getOrElse(valColIdx) { valueColumn }})"
+            val pivotCols = listOf(columns[rowColIdx], metricTitle, "Tỷ trọng %")
+            val pivotFormats = listOf("text", numFmt, "percent")
+            val lastPivotDataRow = pivotStartRow + rowKeys.size - 1
+            val grandTotalRowNum = lastPivotDataRow + 1
+
+            val pivotRows = rowKeys.mapIndexed { rIdx, rKey ->
+                val rNum = pivotStartRow + rIdx
+                val metricFormula = when (op) {
+                    "count" -> "=COUNTIF($rowCritRange, A$rNum)"
+                    "avg", "mean" -> "=IFERROR(AVERAGEIF($rowCritRange, A$rNum, $valSumRange), 0)"
+                    "min" -> "=IFERROR(MINIFS($valSumRange, $rowCritRange, A$rNum), 0)"
+                    "max" -> "=IFERROR(MAXIFS($valSumRange, $rowCritRange, A$rNum), 0)"
+                    else -> "=SUMIF($rowCritRange, A$rNum, $valSumRange)"
+                }
+                val shareFormula = "=IFERROR(B$rNum/\$B$$grandTotalRowNum, 0)"
+                listOf(JsonPrimitive(rKey), JsonPrimitive(metricFormula), JsonPrimitive(shareFormula))
+            }.toMutableList()
+
+            val totalMetricFormula = when (op) {
+                "avg", "mean" -> "=AVERAGE(B$pivotStartRow:B$lastPivotDataRow)"
+                "min" -> "=MIN(B$pivotStartRow:B$lastPivotDataRow)"
+                "max" -> "=MAX(B$pivotStartRow:B$lastPivotDataRow)"
+                else -> "=SUM(B$pivotStartRow:B$lastPivotDataRow)"
+            }
+            pivotRows.add(listOf(JsonPrimitive("Tổng cộng"), JsonPrimitive(totalMetricFormula), JsonPrimitive("=SUM(C$pivotStartRow:C$lastPivotDataRow)")))
+
+            SheetSpec(
+                name = cleanPivot,
+                columns = pivotCols,
+                formats = pivotFormats,
+                rows = pivotRows,
+                titleBanner = "Báo cáo Tổng hợp: $metricTitle theo ${columns[rowColIdx]}",
+                subtitle = "Công thức động (${op.uppercase()}) liên kết trực tiếp tới $cleanRaw",
+                tabColor = "2563EB",
+                boldRows = listOf(pivotRows.lastIndex),
+                freezeHeader = true,
+                autoFilter = false,
+                chart = if (chartType.lowercase() != "none") {
+                    ChartSpec(
+                        type = chartType.lowercase(),
+                        title = "$metricTitle theo ${columns[rowColIdx]}",
+                        categoriesRange = "A$pivotStartRow:A$lastPivotDataRow",
+                        valuesRange = "B$pivotStartRow:B$lastPivotDataRow",
+                        seriesName = metricTitle,
+                    )
+                } else null,
+            )
+        }
+
+        val wbSpec = WorkbookSpec(
+            theme = theme,
+            sheets = listOf(pivotSpec, rawSheet),
+        )
+        return createWorkbookFromJsonSpec(json.encodeToString(WorkbookSpec.serializer(), wbSpec), outFile)
+    }
+
     fun addSheet(file: File, sheetName: String, rows: List<List<String>>) {
         val entries = readZip(file)
         val wbBytes = entries["xl/workbook.xml"] ?: throw IllegalArgumentException("Invalid XLSX workbook")

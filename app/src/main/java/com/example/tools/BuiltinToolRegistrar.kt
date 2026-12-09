@@ -12,6 +12,7 @@ import com.example.automation.VbaInspector
 import com.example.data.AggSpecInput
 import com.example.data.DataProcessingEngine
 import com.example.data.DataTransformationEngine
+import com.example.data.DocumentRagRepository
 import com.example.data.FileVersionRepository
 import com.example.data.MemoryRepository
 import com.example.data.SkillPluginRepository
@@ -26,6 +27,7 @@ import com.example.office.OfficeCliExecutor
 import com.example.office.OfficeCompareEngine
 import com.example.office.PdfEngine
 import com.example.office.PptxProEngine
+import com.example.office.ScanFilterMode
 import com.example.office.XlsxFormulaEngine
 import com.example.office.XlsxProEngine
 import com.example.validation.ValidationEngine
@@ -55,10 +57,12 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.text.Normalizer
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
+import kotlin.math.ln
 
 /**
  * Registers all NexoAI Local Tool Ecosystem modules into [ToolRegistry] so they can be
@@ -83,6 +87,7 @@ object BuiltinToolRegistrar {
         workflowOrchestratorProvider: () -> WorkflowOrchestrator,
         onTaskPlanUpdated: ((goal: String, tasks: List<TaskPlanItem>) -> Unit)? = null,
         subAgentEngineProvider: (() -> SubAgentEngine?)? = null,
+        documentRagRepository: DocumentRagRepository? = null,
     ) {
         registerCoreTools(
             registry = registry,
@@ -96,7 +101,7 @@ object BuiltinToolRegistrar {
         )
         registerOfficeTools(registry, appContext, fileVersionRepository)
         registerDataTools(registry, fileVersionRepository, dataTransformationEngine)
-        registerFileTools(registry, appContext, fileVersionRepository)
+        registerFileTools(registry, appContext, fileVersionRepository, documentRagRepository)
         registerAutomationTools(registry, automationEngine, workflowOrchestratorProvider)
         registerValidationTools(registry, appContext)
     }
@@ -293,12 +298,13 @@ object BuiltinToolRegistrar {
                     id = "plugin_call",
                     displayName = "HTTP Plugin Caller",
                     category = ToolCategory.AUTOMATION,
-                    description = "Invoke an enabled HTTP/REST Plugin listed in [ACTIVE_PLUGINS] using its plugin_id and optional params/path_suffix.",
+                    description = "Invoke an enabled HTTP/REST Plugin (GET, POST, PUT, PATCH, DELETE) listed in [ACTIVE_PLUGINS] using its plugin_id and optional params/body/path_suffix.",
                     parameterSchema = schemaObj(
                         props = mapOf(
                             "plugin_id" to propStr("Exact ID of enabled plugin from [ACTIVE_PLUGINS]"),
                             "path_suffix" to propStr("Optional relative path suffix appended to plugin baseUrl"),
-                            "params" to propObj("Optional key-value map for URL substitution, query params, or POST body"),
+                            "params" to propObj("Optional key-value map for URL {{param}} substitution, query params (GET/DELETE), or JSON body (POST/PUT/PATCH)"),
+                            "body" to propObj("Optional explicit JSON body object for POST/PUT/PATCH requests"),
                         ),
                         required = listOf("plugin_id"),
                     ),
@@ -335,9 +341,12 @@ object BuiltinToolRegistrar {
                     if (suffix.isNotBlank()) targetUrl = targetUrl.trimEnd('/') + "/" + suffix.trimStart('/')
                     val parsed = targetUrl.toHttpUrlOrNull() ?: return fail(metadata.id, "Invalid plugin URL resolved: $targetUrl")
 
-                    val method = plugin.method.trim().uppercase(Locale.US)
+                    val method = plugin.method.trim().uppercase(Locale.US).let {
+                        if (it in setOf("GET", "POST", "PUT", "PATCH", "DELETE")) it else "GET"
+                    }
+                    val usesJsonBody = method in setOf("POST", "PUT", "PATCH")
                     val urlBuilder = parsed.newBuilder()
-                    if (method != "POST") {
+                    if (!usesJsonBody) {
                         for ((k, v) in mergedParams) {
                             if (k !in used && v.isNotBlank()) urlBuilder.addQueryParameter(k, v)
                         }
@@ -348,13 +357,21 @@ object BuiltinToolRegistrar {
                         val hVal = (hv as? JsonPrimitive)?.content ?: hv.toString()
                         if (hk.isNotBlank() && hVal.isNotBlank()) reqBuilder.header(hk, hVal)
                     }
-                    if (method == "POST") {
-                        val bodyJson = buildJsonObject {
+                    if (usesJsonBody) {
+                        val explicitBody = args["body"]?.let { el ->
+                            when (el) {
+                                is JsonPrimitive -> el.content
+                                else -> el.toString()
+                            }
+                        }
+                        val bodyJson = explicitBody ?: buildJsonObject {
                             for ((k, v) in mergedParams) {
                                 if (k !in used) put(k, JsonPrimitive(v))
                             }
                         }.toString()
-                        reqBuilder.post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        reqBuilder.method(method, bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    } else if (method == "DELETE") {
+                        reqBuilder.delete()
                     } else {
                         reqBuilder.get()
                     }
@@ -363,7 +380,7 @@ object BuiltinToolRegistrar {
                         httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                             val rawBody = resp.body?.string().orEmpty()
                             val clipped = if (rawBody.length > 12_000) rawBody.take(12_000) + "\n...[truncated]" else rawBody
-                            val out = "Plugin '${plugin.name}' -> HTTP ${resp.code}\nURL: $finalUrl\n\n$clipped".trim()
+                            val out = "Plugin '${plugin.name}' ($method) -> HTTP ${resp.code}\nURL: $finalUrl\n\n$clipped".trim()
                             if (resp.isSuccessful) ok(metadata.id, out) else fail(metadata.id, out)
                         }
                     } catch (err: Throwable) {
@@ -559,17 +576,25 @@ object BuiltinToolRegistrar {
                     id = "excel_workbook_tool",
                     displayName = "Excel Workbook Engine",
                     category = ToolCategory.OFFICE,
-                    description = "Structured XLSX workbook tool: create executive multi-sheet dashboards with themes, KPI cards, formulas, namedRanges, validations, dataBar/colorScale/cellIs conditional formatting, multi-series & multi-charts (bar/hbar/line/area/pie/doughnut), read sheets, set ranges, append rows, add sheets, inspect structure, audit & recalculate formulas, or evaluate single cells.",
+                    description = "Structured XLSX workbook tool: create executive multi-sheet dashboards with themes, KPI cards, formulas, namedRanges, validations, dataBar/colorScale/cellIs conditional formatting, multi-series & multi-charts (bar/hbar/line/area/pie/doughnut), build formula-driven Pivot workbooks (create_pivot), read sheets, set ranges, append rows, add sheets, inspect structure, audit & recalculate formulas, or evaluate single cells.",
                     parameterSchema = schemaObj(
                         props = mapOf(
                             "action" to propEnum(
                                 "Operation to perform",
-                                listOf("create_book", "read_sheet", "set_range", "append_rows", "add_sheet", "audit", "inspect", "list_functions", "evaluate_cell"),
+                                listOf("create_book", "create_pivot", "read_sheet", "set_range", "append_rows", "add_sheet", "audit", "inspect", "list_functions", "evaluate_cell"),
                             ),
                             "file" to propStr("Target XLSX filename inside workspace (required except for list_functions)"),
                             "sheet" to propStr("Sheet name or 0-based index"),
                             "cell" to propStr("Cell reference such as B2 for evaluate_cell or start cell for set_range"),
                             "spec" to propObj("Workbook JSON spec with theme, namedRanges, sheets (kpis, charts, alerts with dataBar/colorScale, merges, landscape) for create_book"),
+                            "source_file" to propStr("Source CSV/JSON/XLSX dataset file for create_pivot"),
+                            "row_column" to propStr("Row grouping column name for create_pivot"),
+                            "pivot_column" to propStr("Optional cross-tab column field for create_pivot"),
+                            "value_column" to propStr("Numeric column to aggregate (or '*' with agg_op='count') for create_pivot"),
+                            "agg_op" to propStr("Aggregation for create_pivot: sum | avg | count"),
+                            "pivot_sheet" to propStr("Output pivot sheet name (default 'Pivot')"),
+                            "theme" to propStr("Workbook theme for create_pivot: navy | emerald | royal | slate | burgundy"),
+                            "chart_type" to propStr("Pivot chart type: bar | hbar | line | pie | none"),
                             "rows" to buildJsonObject {
                                 put("type", "array")
                                 put("description", "2D array of cell strings/numbers/formulas for set_range, append_rows, or add_sheet")
@@ -615,6 +640,38 @@ object BuiltinToolRegistrar {
                                 XlsxProEngine.createWorkbookFromJsonSpec(specJson, working)
                             }
                             ok(metadata.id, "Created ${file.name} safely.\n${formatAuditSummary(report)}", listOf(file.name))
+                        }
+                        "create_pivot" -> {
+                            val srcName = args.str("source_file") ?: return fail(metadata.id, "Missing 'source_file' for create_pivot.")
+                            val srcFile = ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, srcName)
+                            val rowCol = args.str("row_column") ?: return fail(metadata.id, "Missing 'row_column' for create_pivot.")
+                            val valCol = args.str("value_column") ?: "*"
+                            val pivCol = args.str("pivot_column")?.takeIf { it.isNotBlank() }
+                            val aggOp = args.str("agg_op") ?: "sum"
+                            val theme = args.str("theme") ?: "navy"
+                            val chartType = args.str("chart_type") ?: "bar"
+                            val pivotSheet = args.str("pivot_sheet")?.ifBlank { "Pivot" } ?: "Pivot"
+                            val ds = DataProcessingEngine.loadDataset(srcFile, sheetSelector = args.str("sheet"))
+                            val (report, _) = fileVersionRepository.executeSafeEdit(
+                                ctx.workspaceId,
+                                ctx.workspaceDir,
+                                file,
+                                "excel_create_pivot",
+                            ) { working ->
+                                XlsxProEngine.createPivotWorkbook(
+                                    columns = ds.columns,
+                                    rows = ds.rows,
+                                    rowColumn = rowCol,
+                                    pivotColumn = pivCol,
+                                    valueColumn = valCol,
+                                    aggOp = aggOp,
+                                    outFile = working,
+                                    pivotSheetName = pivotSheet,
+                                    theme = theme,
+                                    chartType = chartType,
+                                )
+                            }
+                            ok(metadata.id, "Created dynamic Pivot workbook '${file.name}' (RawData + $pivotSheet).\n${formatAuditSummary(report)}", listOf(file.name))
                         }
                         "read_sheet" -> {
                             val grid = XlsxProEngine.readSheetAsGrid(file, args.str("sheet"), maxRows = 250)
@@ -705,11 +762,19 @@ object BuiltinToolRegistrar {
                     id = "word_document_tool",
                     displayName = "Word DOCX Engine",
                     category = ToolCategory.OFFICE,
-                    description = "Create executive styled DOCX documents (cover banners, KPI strips, semantic callouts, fenced code, aligned/total tables, checklists, images), read DOCX content as Markdown, append paragraphs, insert images, or apply A4 page layout in-place.",
+                    description = "Create executive styled DOCX documents (cover banners, KPI strips, semantic callouts, fenced code, aligned/total tables, checklists, images), read DOCX content as Markdown, fill {{Key}}/{Key}/[Key] templates, run XLSX->DOCX mail merge, find & replace text across runs/headers/footers, append paragraphs, insert images, or apply A4 page layout in-place.",
                     parameterSchema = schemaObj(
                         props = mapOf(
-                            "action" to propEnum("Action", listOf("create", "read", "append", "add_image", "format_a4")),
-                            "file" to propStr("Target DOCX file inside workspace"),
+                            "action" to propEnum("Action", listOf("create", "read", "append", "add_image", "format_a4", "fill_template", "mail_merge", "replace")),
+                            "file" to propStr("Target DOCX file (or output DOCX path for fill_template / template path for mail_merge)"),
+                            "template_file" to propStr("Source template DOCX filename for fill_template or mail_merge"),
+                            "data" to propObj("Key-value map for fill_template (e.g. {\"TenKhachHang\":\"Nguyen Van A\"})"),
+                            "data_file" to propStr("Workspace JSON map (for fill_template) or XLSX data table (for mail_merge)"),
+                            "sheet" to propStr("Optional XLSX sheet selector for mail_merge"),
+                            "prefix" to propStr("Filename prefix for mail_merge outputs"),
+                            "max_rows" to propInt("Max rows for mail_merge (default 50, max 50)"),
+                            "find" to propStr("Text to find for replace"),
+                            "replace" to propStr("Replacement text for replace"),
                             "markdown" to propStr("Markdown body for create"),
                             "preset" to propStr("Preset: official | contract | report | modern | executive | emerald | minimal"),
                             "header" to propStr("Optional running header"),
@@ -773,6 +838,47 @@ object BuiltinToolRegistrar {
                             }
                             ok(metadata.id, "Formatted ${file.name} in-place for A4 printing.", listOf(file.name))
                         }
+                        "fill_template" -> {
+                            val tplName = args.str("template_file")?.takeIf { it.isNotBlank() } ?: fileName
+                            val tplFile = ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, tplName)
+                            val values = LinkedHashMap<String, String>()
+                            args["data"]?.let { el ->
+                                val obj = el as? JsonObject ?: return fail(metadata.id, "'data' must be a JSON object.")
+                                obj.forEach { (k, v) -> values[k] = (v as? JsonPrimitive)?.content ?: v.toString() }
+                            }
+                            if (values.isEmpty()) {
+                                val dataPath = args.str("data_file") ?: return fail(metadata.id, "Provide 'data' JSON object or 'data_file' JSON path.")
+                                val df = ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, dataPath)
+                                val obj = json.parseToJsonElement(df.readText(Charsets.UTF_8)).jsonObject
+                                obj.forEach { (k, v) -> values[k] = (v as? JsonPrimitive)?.content ?: v.toString() }
+                            }
+                            val (hits, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, file, "docx_fill_template") { w ->
+                                val srcTpl = if (tplFile == file) w else tplFile
+                                DocxProEngine.fillTemplate(srcTpl, w, values)
+                            }
+                            ok(metadata.id, "Filled template '${tplFile.name}' -> '${file.name}' ($hits replacement(s)).", listOf(file.name))
+                        }
+                        "mail_merge" -> {
+                            val tplName = args.str("template_file")?.takeIf { it.isNotBlank() } ?: fileName
+                            val tplFile = ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, tplName)
+                            val dataName = args.str("data_file") ?: return fail(metadata.id, "Missing 'data_file' (XLSX) for mail_merge.")
+                            val dataFile = ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, dataName)
+                            val prefix = args.str("prefix")?.ifBlank { tplFile.nameWithoutExtension } ?: tplFile.nameWithoutExtension
+                            val maxRows = (args["max_rows"]?.jsonPrimitive?.intOrNull ?: 50).coerceIn(1, 50)
+                            val created = DocxProEngine.mailMerge(tplFile, dataFile, ctx.workspaceDir, args.str("sheet"), prefix, maxRows)
+                            created.forEach { outF ->
+                                fileVersionRepository.snapshotFile(ctx.workspaceId, ctx.workspaceDir, outF, "docx_mail_merge")
+                            }
+                            ok(metadata.id, "Mail merge generated ${created.size} DOCX file(s): ${created.joinToString { it.name }}", created.map { it.name })
+                        }
+                        "replace" -> {
+                            val find = args.str("find") ?: return fail(metadata.id, "Missing 'find' text for replace.")
+                            val repl = args.str("replace") ?: ""
+                            val (hits, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, file, "docx_replace") { w ->
+                                KotlinOoxmlEngine.replaceDocxText(w, find, repl)
+                            }
+                            ok(metadata.id, "Replaced $hits occurrence(s) of '$find' in ${file.name}.", listOf(file.name))
+                        }
                         else -> fail(metadata.id, "Unknown word_document_tool action '$action'.")
                     }
                 }
@@ -785,15 +891,35 @@ object BuiltinToolRegistrar {
                     id = "pdf_document_tool",
                     displayName = "PDF Pro & Offline OCR Engine",
                     category = ToolCategory.OFFICE,
-                    description = "Inspect PDF metadata, read pages, run offline ML Kit OCR on scanned PDFs/images, create PDFs from Markdown, merge/split PDFs, watermark, stamp signatures, or format A4 in-place.",
+                    description = "Complete PDF engine: inspect metadata, read/search text, offline ML Kit OCR, extract_blocks & translate_overlay (layout-preserving PDF translation), create from Markdown or images (from_images), merge/split, rotate_pages, delete_pages, reorder_pages, add_page_numbers, watermark, stamp_image signatures, format A4, or render_pages to PNG.",
                     parameterSchema = schemaObj(
                         props = mapOf(
-                            "action" to propEnum("Action", listOf("info", "read", "ocr", "create", "merge", "split", "watermark", "stamp_image", "format_a4")),
+                            "action" to propEnum(
+                                "Action",
+                                listOf(
+                                    "info", "read", "ocr", "search", "extract_blocks", "translate_overlay",
+                                    "create", "from_images", "merge", "split",
+                                    "rotate_pages", "delete_pages", "reorder_pages", "add_page_numbers",
+                                    "watermark", "stamp_image", "format_a4", "render_pages",
+                                ),
+                            ),
                             "file" to propStr("Target PDF or image filename inside workspace"),
-                            "output_file" to propStr("Output PDF filename for merge/split/create"),
+                            "output_file" to propStr("Optional output PDF filename (for overlay/split/merge/rotate/delete/reorder/page_numbers)"),
                             "input_files" to buildJsonObject { put("type", "array"); put("description", "List of PDF filenames for merge") },
+                            "input_images" to buildJsonObject { put("type", "array"); put("description", "List of image filenames for from_images") },
+                            "filter" to propStr("Scan filter for from_images: original | enhance | bw"),
                             "from_page" to propInt("Start 1-based page number"),
                             "to_page" to propInt("End 1-based page number"),
+                            "query" to propStr("Search keyword for search action"),
+                            "blocks" to propObj("Map of blockId -> translated text for translate_overlay (from extract_blocks)"),
+                            "pages" to propStr("Page spec (e.g. 'all', 'last', '1,3-5') for rotate_pages/delete_pages/stamp_image"),
+                            "degrees" to propInt("Rotation degrees (90, 180, 270) for rotate_pages"),
+                            "page_order" to buildJsonObject { put("type", "array"); put("description", "1-based page numbers in desired order for reorder_pages") },
+                            "number_format" to propStr("Page number template for add_page_numbers (default 'Trang {page} / {total}')"),
+                            "position" to propStr("Position for add_page_numbers: bottom_center | bottom_left | bottom_right | top_center | top_right"),
+                            "start_number" to propInt("Starting page number (default 1)"),
+                            "prefix" to propStr("PNG output prefix for render_pages"),
+                            "width_px" to propInt("PNG width in pixels (480..2400) for render_pages"),
                             "markdown" to propStr("Markdown body for create"),
                             "title" to propStr("Optional PDF title for create"),
                             "text" to propStr("Watermark text"),
@@ -808,11 +934,14 @@ object BuiltinToolRegistrar {
                 )
 
                 override fun isReadOnlyInvocation(args: JsonObject): Boolean =
-                    args.str("action")?.lowercase(Locale.US) in setOf("info", "read", "ocr")
+                    args.str("action")?.lowercase(Locale.US) in setOf("info", "read", "ocr", "search", "extract_blocks")
 
                 override suspend fun execute(args: JsonObject, ctx: ToolExecutionContext): ToolExecutionResult {
                     val action = args.str("action")?.lowercase(Locale.US).orEmpty()
                     val file = ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, args.str("file").orEmpty())
+                    val outFile = args.str("output_file")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?.let { ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, it) }
+                        ?: file
                     val fromPage = args["from_page"]?.jsonPrimitive?.intOrNull ?: 1
                     val toPage = args["to_page"]?.jsonPrimitive?.intOrNull
                     return when (action) {
@@ -824,6 +953,35 @@ object BuiltinToolRegistrar {
                             else MlKitOcrEngine.ocrImageFile(file)
                             ok(metadata.id, txt.ifBlank { "(No OCR text detected)" })
                         }
+                        "search" -> {
+                            val q = args.str("query") ?: return fail(metadata.id, "Missing 'query' for PDF search.")
+                            ok(metadata.id, PdfEngine.search(appContext, file, q))
+                        }
+                        "extract_blocks" -> {
+                            val blocks = PdfEngine.extractTextBlocks(appContext, file, fromPage, toPage)
+                            if (blocks.isEmpty()) {
+                                ok(metadata.id, "(No extractable text blocks found in ${file.name}; pages may be scanned images.)")
+                            } else {
+                                val out = buildString {
+                                    appendLine("Extracted ${blocks.size} block(s) from ${file.name}:")
+                                    blocks.forEach { b ->
+                                        appendLine("[${b.id}] page=${b.page} size=${String.format(Locale.US, "%.1f", b.fontSize)} bold=${b.isBold} | ${b.text}")
+                                    }
+                                }.trim()
+                                ok(metadata.id, out)
+                            }
+                        }
+                        "translate_overlay" -> {
+                            val blocksObj = args["blocks"] as? JsonObject
+                                ?: return fail(metadata.id, "Missing 'blocks' JSON object mapping block IDs to translated text.")
+                            val map = LinkedHashMap<String, String>(blocksObj.size)
+                            blocksObj.forEach { (k, v) -> map[k] = (v as? JsonPrimitive)?.content ?: v.toString() }
+                            val (count, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, outFile, "pdf_translate_overlay") { w ->
+                                val src = if (outFile == file) w else file
+                                PdfEngine.applyOverlayTranslations(appContext, src, w, map)
+                            }
+                            ok(metadata.id, "Applied layout-preserving PDF overlay to $count block(s) -> ${outFile.name}.", listOf(outFile.name))
+                        }
                         "create" -> {
                             val md = args.str("markdown") ?: return fail(metadata.id, "Missing 'markdown' for PDF create.")
                             fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, file, "pdf_create") { w ->
@@ -831,45 +989,106 @@ object BuiltinToolRegistrar {
                             }
                             ok(metadata.id, "Created PDF ${file.name}.", listOf(file.name))
                         }
+                        "from_images" -> {
+                            val imgs = args["input_images"]?.jsonArray?.map {
+                                ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, it.jsonPrimitive.content)
+                            }.orEmpty()
+                            if (imgs.isEmpty()) return fail(metadata.id, "Provide at least 1 image in 'input_images'.")
+                            val filter = when ((args.str("filter") ?: "enhance").lowercase(Locale.US)) {
+                                "original", "none" -> ScanFilterMode.ORIGINAL
+                                "bw", "mono", "grayscale" -> ScanFilterMode.BW_SCAN
+                                else -> ScanFilterMode.DOCUMENT_ENHANCE
+                            }
+                            val (pages, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, outFile, "pdf_from_images") { w ->
+                                PdfEngine.createPdfFromImages(appContext, imgs, w, filterMode = filter, fitA4 = true)
+                            }
+                            ok(metadata.id, "Created PDF '${outFile.name}' from $pages image(s).", listOf(outFile.name))
+                        }
                         "merge" -> {
                             val inputs = args["input_files"]?.jsonArray?.map {
                                 ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, it.jsonPrimitive.content)
                             }.orEmpty()
                             if (inputs.size < 2) return fail(metadata.id, "Provide at least 2 PDF files in 'input_files'.")
-                            val outFile = ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, args.str("output_file") ?: file.name)
                             fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, outFile, "pdf_merge") { w ->
                                 PdfEngine.merge(appContext, inputs, w)
                             }
                             ok(metadata.id, "Merged ${inputs.size} PDFs into ${outFile.name}.", listOf(outFile.name))
                         }
                         "split" -> {
-                            val outFile = ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, args.str("output_file") ?: "${file.nameWithoutExtension}_part.pdf")
-                            fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, outFile, "pdf_split") { w ->
+                            val splitOut = args.str("output_file")?.trim()?.takeIf { it.isNotEmpty() }
+                                ?.let { ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, it) }
+                                ?: ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, "${file.nameWithoutExtension}_part.pdf")
+                            fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, splitOut, "pdf_split") { w ->
                                 PdfEngine.split(appContext, file, fromPage, toPage ?: fromPage, w)
                             }
-                            ok(metadata.id, "Split pages into ${outFile.name}.", listOf(outFile.name))
+                            ok(metadata.id, "Split pages into ${splitOut.name}.", listOf(splitOut.name))
+                        }
+                        "rotate_pages" -> {
+                            val pagesSpec = args.str("pages") ?: "all"
+                            val deg = args["degrees"]?.jsonPrimitive?.intOrNull ?: 90
+                            val (count, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, outFile, "pdf_rotate") { w ->
+                                val src = if (outFile == file) w else file
+                                PdfEngine.rotatePages(appContext, src, w, pagesSpec, deg)
+                            }
+                            ok(metadata.id, "Rotated $count page(s) by $deg° -> ${outFile.name}.", listOf(outFile.name))
+                        }
+                        "delete_pages" -> {
+                            val pagesSpec = args.str("pages") ?: return fail(metadata.id, "Missing 'pages' spec for delete_pages (e.g. '2,4-5').")
+                            val (count, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, outFile, "pdf_delete_pages") { w ->
+                                val src = if (outFile == file) w else file
+                                PdfEngine.deletePages(appContext, src, w, pagesSpec)
+                            }
+                            ok(metadata.id, "Deleted $count page(s) -> ${outFile.name}.", listOf(outFile.name))
+                        }
+                        "reorder_pages" -> {
+                            val order = args["page_order"]?.jsonArray?.mapNotNull { it.jsonPrimitive.intOrNull }.orEmpty()
+                            if (order.isEmpty()) return fail(metadata.id, "Missing 'page_order' array of 1-based page numbers.")
+                            val (count, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, outFile, "pdf_reorder") { w ->
+                                val src = if (outFile == file) w else file
+                                PdfEngine.reorderPages(appContext, src, w, order)
+                            }
+                            ok(metadata.id, "Reordered $count page(s) -> ${outFile.name}.", listOf(outFile.name))
+                        }
+                        "add_page_numbers" -> {
+                            val fmt = args.str("number_format") ?: "Trang {page} / {total}"
+                            val pos = args.str("position") ?: "bottom_center"
+                            val startNum = args["start_number"]?.jsonPrimitive?.intOrNull ?: 1
+                            val (count, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, outFile, "pdf_page_numbers") { w ->
+                                val src = if (outFile == file) w else file
+                                PdfEngine.addPageNumbers(appContext, src, w, fmt, pos, startNum)
+                            }
+                            ok(metadata.id, "Added page numbers across $count page(s) -> ${outFile.name}.", listOf(outFile.name))
                         }
                         "watermark" -> {
                             val wmText = args.str("text") ?: return fail(metadata.id, "Missing 'text' for watermark.")
-                            val (pages, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, file, "pdf_watermark") { w ->
-                                PdfEngine.addWatermark(appContext, w, w, wmText)
+                            val (pages, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, outFile, "pdf_watermark") { w ->
+                                val src = if (outFile == file) w else file
+                                PdfEngine.addWatermark(appContext, src, w, wmText)
                             }
-                            ok(metadata.id, "Added watermark '$wmText' to $pages page(s) of ${file.name}.", listOf(file.name))
+                            ok(metadata.id, "Added watermark '$wmText' to $pages page(s) of ${outFile.name}.", listOf(outFile.name))
                         }
                         "stamp_image" -> {
                             val imgName = args.str("image_file") ?: return fail(metadata.id, "Missing 'image_file'.")
                             val imgFile = ValidationEngine.resolveSandboxedPath(ctx.workspaceDir, imgName)
-                            val (pages, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, file, "pdf_stamp") { w ->
-                                PdfEngine.stampImage(appContext, w, w, imgFile)
+                            val pagesSpec = args.str("pages") ?: "last"
+                            val (pages, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, outFile, "pdf_stamp") { w ->
+                                val src = if (outFile == file) w else file
+                                PdfEngine.stampImage(appContext, src, w, imgFile, pagesSpec)
                             }
-                            ok(metadata.id, "Stamped '${imgFile.name}' on $pages page(s) of ${file.name}.", listOf(file.name))
+                            ok(metadata.id, "Stamped '${imgFile.name}' on $pages page(s) of ${outFile.name}.", listOf(outFile.name))
                         }
                         "format_a4" -> {
                             val land = args["landscape"]?.jsonPrimitive?.booleanOrNull ?: false
-                            val (pages, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, file, "pdf_format_a4") { w ->
+                            val (pages, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, outFile, "pdf_format_a4") { w ->
                                 PdfEngine.formatPdfA4(appContext, w, landscape = land)
                             }
-                            ok(metadata.id, "Formatted $pages page(s) of ${file.name} to A4.", listOf(file.name))
+                            ok(metadata.id, "Formatted $pages page(s) of ${outFile.name} to A4.", listOf(outFile.name))
+                        }
+                        "render_pages" -> {
+                            val prefix = args.str("prefix") ?: file.nameWithoutExtension
+                            val widthPx = (args["width_px"]?.jsonPrimitive?.intOrNull ?: 1440).coerceIn(480, 2400)
+                            val rendered = PdfEngine.renderPagesToFiles(file, ctx.workspaceDir, fromPage, toPage, prefix, widthPx)
+                            ok(metadata.id, "Rendered ${rendered.size} PDF page(s) to PNG: ${rendered.joinToString { it.name }}", rendered.map { it.name })
                         }
                         else -> fail(metadata.id, "Unknown pdf_document_tool action '$action'.")
                     }
@@ -883,16 +1102,21 @@ object BuiltinToolRegistrar {
                     id = "powerpoint_deck_tool",
                     displayName = "PowerPoint PPTX Engine",
                     category = ToolCategory.OFFICE,
-                    description = "Create executive themed 16:9 PPTX slide decks from Markdown (cover, [section], [quote], KPI cards, 3-4 bento grid cards, ::chart vector charts, ::steps timelines, native tables, images, ::notes presenter notes), read existing PPTX slides, or insert images onto slides.",
+                    description = "Create executive themed 16:9 PPTX slide decks from Markdown (cover, [section], [quote], KPI cards, 3-4 bento grid cards, ::chart vector charts, ::steps timelines, native tables, images, ::notes presenter notes), read existing PPTX slides, add/replace/delete individual slides, insert images onto slides, or render slides to 16:9 PNG previews.",
                     parameterSchema = schemaObj(
                         props = mapOf(
-                            "action" to propEnum("Action", listOf("create", "read_slides", "add_image")),
+                            "action" to propEnum("Action", listOf("create", "read_slides", "add_image", "add_slide", "replace_slide", "delete_slide", "render_slides")),
                             "file" to propStr("Target PPTX file inside workspace"),
-                            "markdown" to propStr("Markdown slide deck split by ---"),
+                            "markdown" to propStr("Markdown slide deck (for create) or single slide Markdown (for add_slide/replace_slide)"),
                             "theme" to propStr("Theme: navy | minimal | dark | emerald | warm | midnight | corporate | ocean"),
                             "footer" to propStr("Optional slide footer label"),
-                            "slide_number" to propInt("1-based slide number for add_image"),
+                            "slide_number" to propInt("1-based slide number for add_image, replace_slide, or delete_slide"),
+                            "insert_at" to propInt("Optional 1-based position for add_slide (defaults to append at end)"),
                             "image_file" to propStr("Workspace image filename for add_image"),
+                            "prefix" to propStr("Filename prefix for render_slides PNGs"),
+                            "width_px" to propInt("PNG width in pixels (640..1920) for render_slides"),
+                            "start_slide" to propInt("1-based start slide for render_slides"),
+                            "end_slide" to propInt("1-based end slide for render_slides"),
                         ),
                         required = listOf("action", "file"),
                     ),
@@ -924,6 +1148,43 @@ object BuiltinToolRegistrar {
                                 PptxProEngine.addImageToPptx(w, sNum, imgFile)
                             }
                             ok(metadata.id, "Inserted '${imgFile.name}' onto slide $sNum of ${file.name}.", listOf(file.name))
+                        }
+                        "add_slide" -> {
+                            val md = args.str("markdown") ?: return fail(metadata.id, "Missing 'markdown' for add_slide.")
+                            val insertAt = args["insert_at"]?.jsonPrimitive?.intOrNull ?: -1
+                            val theme = args.str("theme")
+                            val footer = args.str("footer") ?: "NexoAI"
+                            val (total, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, file, "pptx_add_slide") { w ->
+                                PptxProEngine.addOrUpdateSlide(w, md, insertAt = insertAt, replaceSlideNumber = null, themeId = theme, footerLabel = footer, workspaceDir = ctx.workspaceDir)
+                            }
+                            ok(metadata.id, "Added slide to '${file.name}' (total $total slide(s)).", listOf(file.name))
+                        }
+                        "replace_slide" -> {
+                            val md = args.str("markdown") ?: return fail(metadata.id, "Missing 'markdown' for replace_slide.")
+                            val sNum = args["slide_number"]?.jsonPrimitive?.intOrNull
+                                ?: return fail(metadata.id, "Missing 'slide_number' for replace_slide.")
+                            val theme = args.str("theme")
+                            val footer = args.str("footer") ?: "NexoAI"
+                            val (total, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, file, "pptx_replace_slide") { w ->
+                                PptxProEngine.addOrUpdateSlide(w, md, insertAt = -1, replaceSlideNumber = sNum, themeId = theme, footerLabel = footer, workspaceDir = ctx.workspaceDir)
+                            }
+                            ok(metadata.id, "Replaced slide $sNum in '${file.name}' (total $total slide(s)).", listOf(file.name))
+                        }
+                        "delete_slide" -> {
+                            val sNum = args["slide_number"]?.jsonPrimitive?.intOrNull
+                                ?: return fail(metadata.id, "Missing 'slide_number' for delete_slide.")
+                            val (total, _) = fileVersionRepository.executeSafeEdit(ctx.workspaceId, ctx.workspaceDir, file, "pptx_delete_slide") { w ->
+                                PptxProEngine.deleteSlide(w, sNum)
+                            }
+                            ok(metadata.id, "Deleted slide $sNum from '${file.name}' ($total slide(s) remaining).", listOf(file.name))
+                        }
+                        "render_slides" -> {
+                            val prefix = args.str("prefix") ?: file.nameWithoutExtension
+                            val widthPx = (args["width_px"]?.jsonPrimitive?.intOrNull ?: 1280).coerceIn(640, 1920)
+                            val startSlide = args["start_slide"]?.jsonPrimitive?.intOrNull ?: 1
+                            val endSlide = args["end_slide"]?.jsonPrimitive?.intOrNull ?: Int.MAX_VALUE
+                            val rendered = PptxProEngine.renderSlidesToPng(file, ctx.workspaceDir, prefix, widthPx, startSlide, endSlide)
+                            ok(metadata.id, "Rendered ${rendered.size} slide(s) to PNG: ${rendered.joinToString { it.name }}", rendered.map { it.name })
                         }
                         else -> fail(metadata.id, "Unknown powerpoint_deck_tool action '$action'.")
                     }
@@ -1065,10 +1326,10 @@ object BuiltinToolRegistrar {
                     id = "data_csv_json_tool",
                     displayName = "Tabular Data Processor",
                     category = ToolCategory.DATA,
-                    description = "Inspect, profile descriptive stats, clean missing values, deduplicate, filter, sort, or convert CSV/TSV/JSON/XLSX datasets in-workspace without Python.",
+                    description = "Inspect, profile descriptive stats, clean missing values, deduplicate, filter, sort, pivot (crosstab), or convert CSV/TSV/JSON/XLSX datasets in-workspace without Python.",
                     parameterSchema = schemaObj(
                         props = mapOf(
-                            "action" to propEnum("Action", listOf("inspect", "stats", "clean_missing", "deduplicate", "filter", "sort", "convert")),
+                            "action" to propEnum("Action", listOf("inspect", "stats", "clean_missing", "deduplicate", "filter", "sort", "pivot", "convert")),
                             "file" to propStr("Input dataset file (csv, tsv, json, xlsx)"),
                             "output_file" to propStr("Output file for mutating actions or convert"),
                             "sheet" to propStr("Optional XLSX sheet name/index"),
@@ -1080,6 +1341,11 @@ object BuiltinToolRegistrar {
                             "sort_column" to propStr("Column name to sort by"),
                             "ascending" to propBool("Sort ascending (default true)"),
                             "key_columns" to buildJsonObject { put("type", "array"); put("description", "Optional key column names for deduplicate") },
+                            "row_columns" to buildJsonObject { put("type", "array"); put("description", "Row grouping columns for pivot") },
+                            "pivot_column" to propStr("Cross-tab column name for pivot"),
+                            "value_column" to propStr("Numeric column to aggregate (or '*' with agg_op='count') for pivot"),
+                            "agg_op" to propStr("Aggregation for pivot: sum | avg | min | max | count"),
+                            "include_totals" to propBool("Include Total row and column for pivot (default true)"),
                         ),
                         required = listOf("action", "file"),
                     ),
@@ -1144,6 +1410,15 @@ object BuiltinToolRegistrar {
                                     val asc = args["ascending"]?.jsonPrimitive?.booleanOrNull ?: true
                                     DataProcessingEngine.sort(ds, listOf(SortSpecInput(col, asc)))
                                 }
+                                "pivot" -> {
+                                    val rowCols = args["row_columns"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty()
+                                        .ifEmpty { listOfNotNull(args.str("column")) }
+                                    val pivCol = args.str("pivot_column") ?: return fail(metadata.id, "Missing 'pivot_column' for pivot.")
+                                    val valCol = args.str("value_column") ?: "*"
+                                    val aggOp = args.str("agg_op") ?: "sum"
+                                    val incTotals = args["include_totals"]?.jsonPrimitive?.booleanOrNull ?: true
+                                    DataProcessingEngine.pivotTable(ds, rowCols, pivCol, valCol, aggOp, incTotals)
+                                }
                                 "convert" -> ds
                                 else -> return fail(metadata.id, "Unknown data_csv_json_tool action '$action'.")
                             }
@@ -1169,7 +1444,7 @@ object BuiltinToolRegistrar {
                     id = "data_transform_tool",
                     displayName = "Power Query Pipeline Engine",
                     category = ToolCategory.DATA,
-                    description = "Run reusable multi-step Power Query-style pipelines (clean_missing, deduplicate, filter, sort, group_by, computed_column, join, append, select_columns, rename_columns) and persist reusable pipelines in Room.",
+                    description = "Run reusable multi-step Power Query-style pipelines (clean_missing, deduplicate, filter, sort, group_by, pivot, computed_column, join, append, select_columns, rename_columns) and persist reusable pipelines in Room.",
                     parameterSchema = schemaObj(
                         props = mapOf(
                             "action" to propEnum("Action", listOf("run", "save_pipeline", "run_pipeline", "list_pipelines")),
@@ -1333,6 +1608,7 @@ object BuiltinToolRegistrar {
         registry: ToolRegistry,
         appContext: Context,
         fileVersionRepository: FileVersionRepository,
+        documentRagRepository: DocumentRagRepository? = null,
     ) {
         registry.register(
             object : LocalToolHandler {
@@ -1340,11 +1616,11 @@ object BuiltinToolRegistrar {
                     id = "file_search_tool",
                     displayName = "Workspace File Search",
                     category = ToolCategory.FILE,
-                    description = "List workspace files or search across files by filename pattern or text keyword.",
+                    description = "List workspace files, search by filename/exact keyword, or run smart_search (BM25 + Vietnamese diacritic-folded semantic/section search across cached RAG chunks & workspace files).",
                     parameterSchema = schemaObj(
                         props = mapOf(
-                            "action" to propEnum("Action", listOf("list", "search_name", "search_content")),
-                            "query" to propStr("Filename pattern or keyword"),
+                            "action" to propEnum("Action", listOf("list", "search_name", "search_content", "smart_search")),
+                            "query" to propStr("Filename pattern, exact keyword, or natural-language search query"),
                             "ext" to propStr("Optional extension filter (e.g. xlsx, pdf, docx, csv)"),
                         ),
                         required = listOf("action"),
@@ -1381,22 +1657,41 @@ object BuiltinToolRegistrar {
                             if (query.isBlank()) return fail(metadata.id, "Missing 'query' for search_content.")
                             val hits = mutableListOf<String>()
                             for (f in allFiles.take(40)) {
-                                val text = runCatching {
-                                    when (f.extension.lowercase(Locale.US)) {
-                                        "docx" -> KotlinOoxmlEngine.readDocxText(f)
-                                        "xlsx", "xlsm" -> KotlinOoxmlEngine.readXlsxMarkdown(f)
-                                        "pptx" -> KotlinOoxmlEngine.readPptxMarkdown(f)
-                                        "pdf" -> PdfEngine.search(appContext, f, query)
-                                        "txt", "md", "csv", "tsv", "json", "xml", "bas", "vba" -> f.readText(Charsets.UTF_8)
-                                        else -> ""
-                                    }
-                                }.getOrDefault("")
+                                val text = extractSearchableText(appContext, f)
                                 if (text.contains(query, ignoreCase = true)) {
                                     val matchingLine = text.lines().firstOrNull { it.contains(query, ignoreCase = true) }?.take(140).orEmpty()
                                     hits.add("- ${f.relativeTo(ctx.workspaceDir).path}: $matchingLine")
                                 }
                             }
                             ok(metadata.id, if (hits.isEmpty()) "No content matches for '$query'." else hits.joinToString("\n"))
+                        }
+                        "smart_search" -> {
+                            if (query.isBlank()) return fail(metadata.id, "Missing 'query' for smart_search.")
+                            val ragHits = runCatching {
+                                documentRagRepository?.searchTopChunks(ctx.workspaceId, query, topK = 6).orEmpty()
+                            }.getOrDefault(emptyList())
+                                .filter { (c, _) ->
+                                    extFilter.isBlank() || c.fileName.substringAfterLast('.', "").equals(extFilter, true)
+                                }
+
+                            val ragFileNames = ragHits.map { it.first.fileName.lowercase(Locale.US) }.toSet()
+                            val fallbackFiles = allFiles.filter { it.name.lowercase(Locale.US) !in ragFileNames }.take(35)
+                            val fallbackHits = smartSearchFilesFallback(appContext, ctx.workspaceDir, fallbackFiles, query, topK = 6)
+
+                            val combined = mutableListOf<Pair<Double, String>>()
+                            ragHits.forEach { (chunk, score) ->
+                                val snippet = chunk.content.replace(Regex("""\s+"""), " ").trim().take(220)
+                                combined.add(score to "- [${chunk.fileName} | ${chunk.sectionLabel}] (score=${"%.2f".format(Locale.US, score)}): $snippet")
+                            }
+                            fallbackHits.forEach { (score, line) -> combined.add(score to line) }
+
+                            val topLines = combined.sortedByDescending { it.first }.take(8).map { it.second }
+                            val msg = if (topLines.isEmpty()) {
+                                "No smart search matches for '$query'."
+                            } else {
+                                "Smart Search results for '$query' (${topLines.size} match(es)):\n" + topLines.joinToString("\n")
+                            }
+                            ok(metadata.id, msg)
                         }
                         else -> fail(metadata.id, "Unknown file_search_tool action '$action'.")
                     }
@@ -1908,6 +2203,107 @@ object BuiltinToolRegistrar {
         }
         visit(dir)
         return out.sortedBy { it.name.lowercase(Locale.US) }
+    }
+
+    private fun extractSearchableText(appContext: Context, file: File): String = runCatching {
+        when (file.extension.lowercase(Locale.US)) {
+            "docx" -> KotlinOoxmlEngine.readDocxText(file)
+            "xlsx", "xlsm" -> KotlinOoxmlEngine.readXlsxMarkdown(file)
+            "pptx" -> KotlinOoxmlEngine.readPptxMarkdown(file)
+            "pdf" -> PdfEngine.readPages(appContext, file, 1, 25)
+            "txt", "md", "markdown", "csv", "tsv", "json", "xml", "bas", "vba", "html", "htm" -> file.readText(Charsets.UTF_8)
+            else -> ""
+        }
+    }.getOrDefault("")
+
+    private fun foldVietnamese(input: String): String {
+        val norm = Normalizer.normalize(input.lowercase(Locale.ROOT), Normalizer.Form.NFD)
+        return Regex("""\p{InCombiningDiacriticalMarks}+""").replace(norm, "").replace('đ', 'd')
+    }
+
+    private fun smartSearchFilesFallback(
+        appContext: Context,
+        workspaceDir: File,
+        files: List<File>,
+        query: String,
+        topK: Int,
+    ): List<Pair<Double, String>> {
+        val foldedTerms = foldVietnamese(query)
+            .split(Regex("""[^\p{L}\p{N}]+"""))
+            .filter { it.length >= 2 }
+            .distinct()
+        if (foldedTerms.isEmpty()) return emptyList()
+
+        data class Segment(val relPath: String, val label: String, val raw: String, val folded: String, val metaFolded: String)
+        val segments = mutableListOf<Segment>()
+        for (f in files) {
+            val rel = f.relativeTo(workspaceDir).path
+            val text = extractSearchableText(appContext, f)
+            if (text.isBlank()) continue
+            var section = f.extension.uppercase(Locale.US).ifBlank { "FILE" }
+            val buf = StringBuilder()
+            fun flush() {
+                val content = buf.toString().trim()
+                if (content.isNotEmpty()) {
+                    segments.add(Segment(rel, section, content, foldVietnamese(content), foldVietnamese("$rel $section")))
+                }
+                buf.setLength(0)
+            }
+            for (line in text.lines()) {
+                val t = line.trim()
+                if (t.startsWith("=== Page ") || t.startsWith("## Sheet:") || t.startsWith("## Slide ")) {
+                    flush()
+                    section = t.removePrefix("===").removeSuffix("===").removePrefix("##").trim()
+                    continue
+                }
+                if (buf.length + line.length > 1400 && buf.isNotEmpty()) flush()
+                buf.appendLine(line)
+            }
+            flush()
+        }
+        if (segments.isEmpty()) return emptyList()
+
+        val n = segments.size.toDouble()
+        val avgLen = segments.map { it.folded.length.toDouble() }.average().coerceAtLeast(80.0)
+        val df = foldedTerms.associateWith { term -> segments.count { it.folded.contains(term) } }
+        val k1 = 1.5
+        val b = 0.75
+
+        return segments.mapNotNull { seg ->
+            var score = 0.0
+            var matched = 0
+            val dl = seg.folded.length.toDouble()
+            for (term in foldedTerms) {
+                var tf = 0
+                var idx = 0
+                while (true) {
+                    idx = seg.folded.indexOf(term, idx)
+                    if (idx < 0) break
+                    tf++
+                    idx += term.length
+                }
+                val inMeta = seg.metaFolded.contains(term)
+                if (tf == 0 && !inMeta) continue
+                matched++
+                if (tf > 0) {
+                    val docF = (df[term] ?: 0).toDouble()
+                    val idf = ln((n - docF + 0.5) / (docF + 0.5) + 1.0)
+                    score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * (dl / avgLen))))
+                }
+                if (inMeta) score += 0.85
+            }
+            if (matched >= 2 && foldedTerms.size >= 2) {
+                score *= (1.0 + 0.12 * matched.coerceAtMost(5))
+            }
+            if (score > 0.0) {
+                val snippet = seg.raw.replace(Regex("""\s+"""), " ").trim().take(220)
+                score to "- [${seg.relPath} | ${seg.label}] (score=${"%.2f".format(Locale.US, score)}): $snippet"
+            } else {
+                null
+            }
+        }
+            .sortedByDescending { it.first }
+            .take(topK)
     }
 
     private fun computeSha256(file: File): String {

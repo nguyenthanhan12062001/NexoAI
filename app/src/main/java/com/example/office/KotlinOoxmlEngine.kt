@@ -181,25 +181,49 @@ object KotlinOoxmlEngine {
     fun replaceDocxText(file: File, find: String, replace: String): Int {
         if (find.isEmpty()) throw IllegalArgumentException("find must not be empty")
         val entries = readZipEntries(file)
-        val docBytes = entries["word/document.xml"]
-            ?: throw IllegalArgumentException("Not a valid DOCX file")
-        val doc = parseXml(docBytes)
-        var count = 0
-        val texts = doc.getElementsByTagNameNS("*", "t")
-        for (i in 0 until texts.length) {
-            val node = texts.item(i)
-            val original = node.textContent ?: continue
-            if (original.contains(find)) {
-                val hits = original.split(find).size - 1
-                count += hits
-                node.textContent = original.replace(find, replace)
+        if (!entries.containsKey("word/document.xml")) {
+            throw IllegalArgumentException("Not a valid DOCX file")
+        }
+        val xmlTargets = entries.keys.filter {
+            it == "word/document.xml" || it.matches(Regex("""word/(header|footer)\d+\.xml"""))
+        }
+        var totalCount = 0
+        for (targetPath in xmlTargets) {
+            val docBytes = entries[targetPath] ?: continue
+            val doc = parseXml(docBytes)
+            var partCount = 0
+            val paragraphs = doc.getElementsByTagNameNS("*", "p")
+            for (i in 0 until paragraphs.length) {
+                val p = paragraphs.item(i) as? Element ?: continue
+                val tList = p.getElementsByTagNameNS("*", "t")
+                val tNodes = (0 until tList.length).mapNotNull { tList.item(it) as? Element }
+                if (tNodes.isEmpty()) continue
+                val combined = tNodes.joinToString("") { it.textContent.orEmpty() }
+                if (!combined.contains(find)) continue
+
+                for (node in tNodes) {
+                    val original = node.textContent ?: continue
+                    if (original.contains(find)) {
+                        partCount += original.split(find).size - 1
+                        node.textContent = original.replace(find, replace)
+                    }
+                }
+                val afterPerRun = tNodes.joinToString("") { it.textContent.orEmpty() }
+                if (afterPerRun.contains(find)) {
+                    partCount += afterPerRun.split(find).size - 1
+                    tNodes.first().textContent = afterPerRun.replace(find, replace)
+                    tNodes.drop(1).forEach { it.textContent = "" }
+                }
+            }
+            if (partCount > 0) {
+                entries[targetPath] = serializeXml(doc)
+                totalCount += partCount
             }
         }
-        if (count > 0) {
-            entries["word/document.xml"] = serializeXml(doc)
+        if (totalCount > 0) {
             writeZipEntries(file, entries)
         }
-        return count
+        return totalCount
     }
 
     fun appendDocxParagraph(file: File, text: String, headingLevel: Int = 0) {

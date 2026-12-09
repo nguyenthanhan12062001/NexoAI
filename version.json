@@ -3,26 +3,35 @@
   "appId": "com.nexo.officeai",
   "appName": "NexoAI",
   "activeChannel": "stable",
-  "nextVersionCode": 16,
+  "nextVersionCode": 17,
   "stable": {
-    "versionName": "1.5.1",
-    "versionCode": 15,
-    "minSupportedVersionCode": 1,
-    "tag": "v1.5.1",
-    "releaseDate": "2026-12-08",
-    "status": "released",
-    "releaseNotes": "NexoAI v1.5.1: Chuẩn hóa hệ thống File I/O & Sandbox toàn diện cho Office Engine (khắc phục phân giải đường dẫn, bảo mật sandbox tuyệt đối, thống nhất giữa Office CLI và Workbook Tool) cùng tính năng chọn thư mục/thư mục gốc Workspace tùy chỉnh qua Storage Access Framework."
-  },
-  "beta": {
-    "versionName": "1.5.1-beta.1",
+    "versionName": "1.6.0",
     "versionCode": 16,
     "minSupportedVersionCode": 1,
-    "tag": "v1.5.1-beta.1",
+    "tag": "v1.6.0",
+    "releaseDate": "2026-12-08",
+    "status": "released",
+    "releaseNotes": "NexoAI v1.6.0: Nâng cấp toàn diện hệ sinh thái công cụ — PDF nâng cao (tìm kiếm, trích xuất khối, dịch overlay, xoay/xóa/sắp xếp/đánh số trang, tạo từ ảnh scan, xuất PNG), Word (điền biểu mẫu, trộn thư từ Excel, thay thế chữ qua XML run), PowerPoint (thêm/thay/xóa từng slide, xuất ảnh 16:9 PNG), Excel & Dữ liệu (bảng chéo Pivot + workbook Pivot công thức động SUMIFS/COUNTIFS tự kiểm toán), Tìm kiếm thông minh không dấu, Trí nhớ chỉ đọc cho Sub-Agent và Plugin HTTP CRUD đầy đủ (GET/POST/PUT/PATCH/DELETE) kèm nút Kiểm tra API trực tiếp."
+  },
+  "beta": {
+    "versionName": "1.6.0-beta.1",
+    "versionCode": 17,
+    "minSupportedVersionCode": 1,
+    "tag": "v1.6.0-beta.1",
     "releaseDate": "2026-12-08",
     "status": "standby",
-    "releaseNotes": "Nhánh Beta sẵn sàng cho các bản thử nghiệm sau v1.5.1."
+    "releaseNotes": "Nhánh Beta sẵn sàng cho các bản thử nghiệm sau v1.6.0."
   },
   "history": [
+    {
+      "channel": "stable",
+      "versionName": "1.6.0",
+      "versionCode": 16,
+      "minSupportedVersionCode": 1,
+      "tag": "v1.6.0",
+      "releaseDate": "2026-12-08",
+      "releaseNotes": "NexoAI v1.6.0: Nâng cấp toàn diện hệ sinh thái công cụ — PDF nâng cao (tìm kiếm, trích xuất khối, dịch overlay, xoay/xóa/sắp xếp/đánh số trang, tạo từ ảnh scan, xuất PNG), Word (điền biểu mẫu, trộn thư từ Excel, thay thế chữ qua XML run), PowerPoint (thêm/thay/xóa từng slide, xuất ảnh 16:9 PNG), Excel & Dữ liệu (bảng chéo Pivot + workbook Pivot công thức động SUMIFS/COUNTIFS tự kiểm toán), Tìm kiếm thông minh không dấu, Trí nhớ chỉ đọc cho Sub-Agent và Plugin HTTP CRUD đầy đủ (GET/POST/PUT/PATCH/DELETE) kèm nút Kiểm tra API trực tiếp."
+    },
     {
       "channel": "stable",
       "versionName": "1.5.1",

@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -33,8 +34,10 @@ import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,12 +52,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -65,6 +70,7 @@ import com.example.data.db.SkillEntity
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.LocalNexoColors
 import com.example.ui.theme.NexoDanger
+import kotlinx.coroutines.launch
 
 @Composable
 fun SkillsPluginsDialog(
@@ -92,6 +98,7 @@ fun SkillsPluginsDialog(
     ) -> Unit,
     onDeletePlugin: (String) -> Unit,
     onImportFileUri: (Uri) -> Unit,
+    onTestPlugin: (suspend (baseUrl: String, method: String, headersJson: String, defaultParamsJson: String) -> Pair<Boolean, String>)? = null,
 ) {
     val colors = LocalNexoColors.current
     val strings = LocalAppStrings.current
@@ -459,6 +466,7 @@ fun SkillsPluginsDialog(
                 showCreatePlugin = false
                 editingPlugin = null
             },
+            onTestPlugin = onTestPlugin,
         )
     }
 }
@@ -540,15 +548,19 @@ private fun PluginEditorDialog(
         headersJson: String,
         defaultParamsJson: String,
     ) -> Unit,
+    onTestPlugin: (suspend (baseUrl: String, method: String, headersJson: String, defaultParamsJson: String) -> Pair<Boolean, String>)? = null,
 ) {
     val colors = LocalNexoColors.current
     val strings = LocalAppStrings.current
+    val scope = rememberCoroutineScope()
     var name by remember(initial?.id) { mutableStateOf(initial?.name.orEmpty()) }
     var desc by remember(initial?.id) { mutableStateOf(initial?.description.orEmpty()) }
     var url by remember(initial?.id) { mutableStateOf(initial?.baseUrl.orEmpty()) }
     var method by remember(initial?.id) { mutableStateOf(initial?.method ?: "GET") }
     var headers by remember(initial?.id) { mutableStateOf(initial?.headersJson ?: "{}") }
     var params by remember(initial?.id) { mutableStateOf(initial?.defaultParamsJson ?: "{}") }
+    var isTesting by remember(initial?.id) { mutableStateOf(false) }
+    var testResult by remember(initial?.id) { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -563,35 +575,46 @@ private fun PluginEditorDialog(
                     onValueChange = { name = it },
                     label = { Text(strings.skillNameLabel) },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("plugin_name_input"),
                 )
                 OutlinedTextField(
                     value = desc,
                     onValueChange = { desc = it },
                     label = { Text(strings.skillDescLabel) },
                     maxLines = 2,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("plugin_desc_input"),
                 )
                 Text(strings.pluginMethodLabel, style = MaterialTheme.typography.labelMedium, color = colors.textSecondary)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("GET", "POST").forEach { m ->
-                        val active = method.equals(m, ignoreCase = true)
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .weight(1f)
-                                .defaultMinSize(minHeight = 40.dp)
-                                .clip(CircleShape)
-                                .background(if (active) colors.accentPrimary.copy(alpha = 0.22f) else colors.surfaceElevated)
-                                .border(1.dp, if (active) colors.accentSecondary else colors.border, CircleShape)
-                                .clickable { method = m },
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        listOf("GET", "POST", "PUT"),
+                        listOf("PATCH", "DELETE"),
+                    ).forEach { rowMethods ->
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text(
-                                text = m,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = if (active) colors.accentSecondary else colors.textPrimary,
-                                fontWeight = FontWeight.Bold,
-                            )
+                            rowMethods.forEach { m ->
+                                val active = method.equals(m, ignoreCase = true)
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .clip(CircleShape)
+                                        .background(if (active) colors.accentPrimary.copy(alpha = 0.22f) else colors.surfaceElevated)
+                                        .border(1.dp, if (active) colors.accentSecondary else colors.border, CircleShape)
+                                        .clickable { method = m }
+                                        .testTag("plugin_method_${m.lowercase()}"),
+                                ) {
+                                    Text(
+                                        text = m,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (active) colors.accentSecondary else colors.textPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -601,28 +624,84 @@ private fun PluginEditorDialog(
                     label = { Text(strings.pluginUrlLabel) },
                     placeholder = { Text("https://api.example.com/v1/items/{{id}}") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("plugin_url_input"),
                 )
                 OutlinedTextField(
                     value = headers,
                     onValueChange = { headers = it },
                     label = { Text(strings.pluginHeadersLabel) },
                     maxLines = 3,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("plugin_headers_input"),
                 )
                 OutlinedTextField(
                     value = params,
                     onValueChange = { params = it },
                     label = { Text(strings.pluginParamsLabel) },
                     maxLines = 3,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("plugin_params_input"),
                 )
+                if (onTestPlugin != null) {
+                    OutlinedButton(
+                        onClick = {
+                            if (!isTesting && url.isNotBlank()) {
+                                isTesting = true
+                                scope.launch {
+                                    testResult = try {
+                                        onTestPlugin(url, method, headers, params)
+                                    } finally {
+                                        isTesting = false
+                                    }
+                                }
+                            }
+                        },
+                        enabled = url.isNotBlank() && !isTesting,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("test_plugin_button"),
+                    ) {
+                        if (isTesting) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(strings.pluginTestingLabel)
+                        } else {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(strings.pluginTestButtonLabel)
+                        }
+                    }
+                    testResult?.let { (success, body) ->
+                        val tint = if (success) colors.accentSecondary else NexoDanger
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(tint.copy(alpha = 0.08f))
+                                .border(1.dp, tint.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                                .padding(10.dp)
+                                .testTag("plugin_test_result_card"),
+                        ) {
+                            SelectionContainer {
+                                Text(
+                                    text = body,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = if (success) colors.textPrimary else NexoDanger,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = { if (name.isNotBlank() && url.isNotBlank()) onSave(name, desc, url, method, headers, params) },
                 enabled = name.isNotBlank() && url.isNotBlank(),
+                modifier = Modifier.testTag("save_plugin_button"),
             ) {
                 Text(strings.saveLabel)
             }

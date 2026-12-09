@@ -454,6 +454,62 @@ object DataProcessingEngine {
         return dataset.copy(columns = newCols)
     }
 
+    fun pivotTable(
+        dataset: TabularDataset,
+        rowColumns: List<String>,
+        pivotColumn: String,
+        valueColumn: String,
+        aggOp: String = "sum",
+        includeTotals: Boolean = true,
+    ): TabularDataset {
+        if (rowColumns.isEmpty()) throw IllegalArgumentException("Pivot requires at least one row column.")
+        val rowIndices = rowColumns.map { colIdx(dataset, it) }
+        val pivIdx = colIdx(dataset, pivotColumn)
+        val normalizedOp = aggOp.trim().lowercase(Locale.US).ifBlank { "sum" }
+        val valIdx = if (valueColumn == "*" && normalizedOp == "count") -1 else colIdx(dataset, valueColumn)
+
+        val pivotKeys = LinkedHashSet<String>()
+        val rowGroups = LinkedHashMap<List<String>, MutableList<List<String>>>()
+        for (row in dataset.rows) {
+            val rk = rowIndices.map { row.getOrElse(it) { "" }.trim() }
+            val pk = row.getOrElse(pivIdx) { "" }.trim().ifBlank { "(Blank)" }
+            pivotKeys.add(pk)
+            rowGroups.getOrPut(rk) { mutableListOf() }.add(row)
+        }
+        val orderedPivots = pivotKeys.toList()
+        val outCols = rowIndices.map { dataset.columns[it] } + orderedPivots +
+            (if (includeTotals) listOf("Total") else emptyList())
+
+        val outRows = rowGroups.map { (rKey, gRows) ->
+            val pivVals = orderedPivots.map { pk ->
+                val matching = gRows.filter { it.getOrElse(pivIdx) { "" }.trim().ifBlank { "(Blank)" } == pk }
+                if (matching.isEmpty()) {
+                    if (normalizedOp == "sum" || normalizedOp == "count") "0" else ""
+                } else {
+                    computeAggregation(matching, valIdx, normalizedOp)
+                }
+            }
+            if (includeTotals) {
+                val totalVal = computeAggregation(gRows, valIdx, normalizedOp)
+                rKey + pivVals + totalVal
+            } else {
+                rKey + pivVals
+            }
+        }.toMutableList()
+
+        if (includeTotals && dataset.rows.isNotEmpty()) {
+            val firstRowPad = listOf("Total") + List((rowIndices.size - 1).coerceAtLeast(0)) { "" }
+            val colTotals = orderedPivots.map { pk ->
+                val matching = dataset.rows.filter { it.getOrElse(pivIdx) { "" }.trim().ifBlank { "(Blank)" } == pk }
+                if (matching.isEmpty()) "0" else computeAggregation(matching, valIdx, normalizedOp)
+            }
+            val grandTotal = computeAggregation(dataset.rows, valIdx, normalizedOp)
+            outRows.add(firstRowPad + colTotals + grandTotal)
+        }
+
+        return TabularDataset(outCols, outRows, dataset.source)
+    }
+
     fun toCsvString(dataset: TabularDataset): String {
         val sb = StringBuilder()
         sb.appendLine(dataset.columns.joinToString(",") { escapeCsv(it) })

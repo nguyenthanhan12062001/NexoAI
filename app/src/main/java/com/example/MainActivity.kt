@@ -155,8 +155,15 @@ class MainActivity : ComponentActivity() {
                 contract = ActivityResultContracts.OpenDocumentTree(),
             ) { uri ->
                 uri?.let {
-                    val flag = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                    runCatching { contentResolver.takePersistableUriPermission(it, flag) }
+                    val rwFlag = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    val persistedRw = runCatching {
+                        contentResolver.takePersistableUriPermission(it, rwFlag)
+                    }.isSuccess
+                    if (!persistedRw) {
+                        runCatching {
+                            contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                    }
                     vm.importDirectoryTree(it)
                 }
             }
@@ -384,7 +391,15 @@ class MainActivity : ComponentActivity() {
                                 onCreateWorkspace = vm::createWorkspace,
                                 onRenameWorkspace = vm::renameWorkspace,
                                 onDeleteWorkspace = vm::deleteWorkspace,
-                                onSelectWorkspaceFolder = { workspaceFolderLauncher.launch(null) },
+                                onSelectWorkspaceFolder = {
+                                    runCatching { workspaceFolderLauncher.launch(null) }.onFailure {
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "Thiết bị không hỗ trợ chọn thư mục",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                },
                                 onDismiss = { vm.openWorkspaceSheet(false) },
                             )
                         }
@@ -434,6 +449,7 @@ class MainActivity : ComponentActivity() {
                                 onSavePlugin = vm::savePlugin,
                                 onDeletePlugin = vm::deletePlugin,
                                 onImportFileUri = vm::importSkillOrPluginFromUri,
+                                onTestPlugin = vm::testPlugin,
                             )
                         }
 

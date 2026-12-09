@@ -17,7 +17,7 @@ import java.util.UUID
 
 @Serializable
 data class TransformStepSpec(
-    val op: String, // clean_missing | deduplicate | filter | sort | group_by | computed_column | join | append | select_columns | rename_columns
+    val op: String, // clean_missing | deduplicate | filter | sort | group_by | pivot | computed_column | join | append | select_columns | rename_columns
     val mode: String = "drop",
     val column: String? = null,
     val operator: String? = null,
@@ -25,6 +25,11 @@ data class TransformStepSpec(
     val fillValue: String? = null,
     val keyColumns: List<String> = emptyList(),
     val groupBy: List<String> = emptyList(),
+    val rowColumns: List<String> = emptyList(),
+    val pivotColumn: String? = null,
+    val valueColumn: String? = null,
+    val aggOp: String = "sum",
+    val includeTotals: Boolean = true,
     val aggregations: List<AggSpecInput> = emptyList(),
     val sortBy: List<SortSpecInput> = emptyList(),
     val expression: String? = null,
@@ -81,6 +86,14 @@ class DataTransformationEngine(
                     dataset = current,
                     groupColumns = step.groupBy,
                     aggregations = step.aggregations,
+                )
+                "pivot", "crosstab" -> DataProcessingEngine.pivotTable(
+                    dataset = current,
+                    rowColumns = step.rowColumns.ifEmpty { step.groupBy },
+                    pivotColumn = step.pivotColumn ?: step.column ?: throw IllegalArgumentException("pivot step missing 'pivotColumn'"),
+                    valueColumn = step.valueColumn ?: "*",
+                    aggOp = step.aggOp.ifBlank { "sum" },
+                    includeTotals = step.includeTotals,
                 )
                 "computed_column", "add_column" -> DataProcessingEngine.addComputedColumn(
                     dataset = current,

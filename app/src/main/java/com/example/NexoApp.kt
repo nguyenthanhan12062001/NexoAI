@@ -163,6 +163,7 @@ class NexoApp : Application() {
             workflowOrchestratorProvider = { workflowOrchestrator },
             onTaskPlanUpdated = { goal, tasks -> agentEngine.updateTaskPlan(goal, tasks) },
             subAgentEngineProvider = { subAgentEngine },
+            documentRagRepository = documentRagRepository,
         )
     }
 }

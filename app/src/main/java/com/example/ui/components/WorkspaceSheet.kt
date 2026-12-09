@@ -80,48 +80,54 @@ fun WorkspaceSheet(
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Chọn Workspace",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = colors.textPrimary,
-                    )
-                    Text(
-                        text = "Mỗi workspace quản lý riêng tài liệu & lịch sử chat",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.textSecondary,
-                    )
-                }
-                if (onSelectWorkspaceFolder != null) {
-                    OutlinedButton(
-                        onClick = onSelectWorkspaceFolder,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                        modifier = Modifier.defaultMinSize(minHeight = 44.dp),
-                    ) {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(text = "Chọn thư mục", maxLines = 1, softWrap = false)
-                    }
-                }
-                Button(
-                    onClick = { showCreateDialog = true },
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    modifier = Modifier
-                        .defaultMinSize(minHeight = 44.dp)
-                        .testTag("create_workspace_button"),
+                Text(
+                    text = "Chọn Workspace",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = colors.textPrimary,
+                )
+                Text(
+                    text = "Mỗi workspace quản lý riêng tài liệu & lịch sử chat",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.textSecondary,
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(
-                        text = "Tạo mới",
-                        maxLines = 1,
-                        softWrap = false,
-                    )
+                    if (onSelectWorkspaceFolder != null) {
+                        OutlinedButton(
+                            onClick = onSelectWorkspaceFolder,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("select_workspace_folder_button"),
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(text = "Chọn thư mục", maxLines = 1, softWrap = false)
+                        }
+                    }
+                    Button(
+                        onClick = { showCreateDialog = true },
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("create_workspace_button"),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Tạo mới",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
             }
 

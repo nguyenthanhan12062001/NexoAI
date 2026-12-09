@@ -82,7 +82,7 @@ object ToolRouter {
             containsAny(
                 q,
                 "excel", "xlsx", "bảng tính", "trang tính", "sheet", "csv", "json", "sql",
-                "công thức", "formula", "dashboard", "kpi", "biểu đồ", "chart", "pivot",
+                "công thức", "formula", "dashboard", "kpi", "biểu đồ", "chart", "pivot", "crosstab",
                 "doanh thu", "lợi nhuận", "bảng dữ liệu", "vba",
             )
         if (wantsExcelOrData) {
@@ -91,17 +91,17 @@ object ToolRouter {
 
         // Selective Office specialist tools (instead of always blasting all 5 schemas)
         var addedOfficeSpecialist = false
-        if ("docx" in exts || "doc" in exts || containsAny(q, "word", "docx", "văn bản", "hợp đồng", "công văn", "biên bản", "mail merge")) {
+        if ("docx" in exts || "doc" in exts || containsAny(q, "word", "docx", "văn bản", "hợp đồng", "công văn", "biên bản", "mail merge", "điền mẫu", "fill template", "thay thế chữ")) {
             selected.add("word_document_tool")
             addedOfficeSpecialist = true
         }
         if ("pdf" in exts || exts.any { it in setOf("png", "jpg", "jpeg", "webp") } ||
-            containsAny(q, "pdf", "scan", "ocr", "watermark", "đóng dấu", "ký tên", "chữ ký", "dịch pdf", "trích xuất trang")
+            containsAny(q, "pdf", "scan", "ocr", "watermark", "đóng dấu", "ký tên", "chữ ký", "dịch pdf", "trích xuất trang", "xoay trang", "xóa trang", "đánh số trang", "rotate", "reorder", "page number")
         ) {
             selected.add("pdf_document_tool")
             addedOfficeSpecialist = true
         }
-        if ("pptx" in exts || "ppt" in exts || containsAny(q, "pptx", "powerpoint", "slide", "thuyết trình", "deck", "bento", "swot")) {
+        if ("pptx" in exts || "ppt" in exts || containsAny(q, "pptx", "powerpoint", "slide", "thuyết trình", "deck", "bento", "swot", "thêm slide", "xóa slide", "xuất ảnh slide")) {
             selected.add("powerpoint_deck_tool")
             addedOfficeSpecialist = true
         }
@@ -120,7 +120,8 @@ object ToolRouter {
         // File Management, Search, Versions, Workflows
         val wantsFilesOrWorkflow = containsAny(
             q,
-            "tìm file", "tìm kiếm file", "workspace", "metadata", "phiên bản", "version",
+            "tìm file", "tìm kiếm file", "smart search", "tìm thông minh", "tìm ngữ nghĩa",
+            "workspace", "metadata", "phiên bản", "version",
             "khôi phục", "restore", "backup", "đổi tên", "xóa file", "workflow", "pipeline",
             "hàng loạt", "batch", "tự động", "automation",
         )

@@ -205,10 +205,14 @@ object PdfEngine {
     }
 
     fun getPageCount(file: File): Int {
-        return runCatching {
+        val renderedCount = runCatching {
             ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 PdfRenderer(pfd).use { it.pageCount }
             }
+        }.getOrDefault(0)
+        if (renderedCount > 0) return renderedCount
+        return runCatching {
+            PDDocument.load(file).use { it.numberOfPages }
         }.getOrDefault(0)
     }
 
@@ -1180,6 +1184,169 @@ object PdfEngine {
             }
         }
         return Triple(220f / 255f, 38f / 255f, 38f / 255f)
+    }
+
+    fun rotatePages(
+        context: Context,
+        sourceFile: File,
+        outFile: File,
+        pageSpec: String = "all",
+        degrees: Int = 90,
+    ): Int {
+        ensureInitialized(context)
+        val normDeg = ((degrees % 360) + 360) % 360
+        if (normDeg % 90 != 0) {
+            throw IllegalArgumentException("Rotation degrees must be a multiple of 90 (got $degrees).")
+        }
+        outFile.parentFile?.mkdirs()
+        val temp = File(outFile.parentFile, ".tmp_rot_${System.currentTimeMillis()}_${outFile.name}")
+        var rotatedCount = 0
+        PDDocument.load(sourceFile).use { doc ->
+            val total = doc.numberOfPages
+            if (total == 0) throw IllegalStateException("PDF has 0 pages")
+            val targets = resolvePageIndices(pageSpec, total)
+            for (idx in targets) {
+                val page = doc.getPage(idx)
+                page.rotation = ((page.rotation + normDeg) % 360 + 360) % 360
+                rotatedCount++
+            }
+            doc.save(temp)
+        }
+        if (outFile.exists()) outFile.delete()
+        if (!temp.renameTo(outFile)) {
+            temp.copyTo(outFile, overwrite = true)
+            temp.delete()
+        }
+        return rotatedCount
+    }
+
+    fun deletePages(
+        context: Context,
+        sourceFile: File,
+        outFile: File,
+        pageSpec: String,
+    ): Int {
+        ensureInitialized(context)
+        if (pageSpec.isBlank()) throw IllegalArgumentException("pageSpec cannot be empty")
+        outFile.parentFile?.mkdirs()
+        val temp = File(outFile.parentFile, ".tmp_del_${System.currentTimeMillis()}_${outFile.name}")
+        var removedCount = 0
+        PDDocument.load(sourceFile).use { doc ->
+            val total = doc.numberOfPages
+            if (total == 0) throw IllegalStateException("PDF has 0 pages")
+            val targets = resolvePageIndices(pageSpec, total).toSet()
+            if (targets.size >= total) {
+                throw IllegalArgumentException("Cannot delete all $total page(s) from PDF.")
+            }
+            targets.sortedDescending().forEach { idx ->
+                doc.removePage(idx)
+                removedCount++
+            }
+            doc.save(temp)
+        }
+        if (outFile.exists()) outFile.delete()
+        if (!temp.renameTo(outFile)) {
+            temp.copyTo(outFile, overwrite = true)
+            temp.delete()
+        }
+        return removedCount
+    }
+
+    fun reorderPages(
+        context: Context,
+        sourceFile: File,
+        outFile: File,
+        pageOrder: List<Int>,
+    ): Int {
+        ensureInitialized(context)
+        if (pageOrder.isEmpty()) throw IllegalArgumentException("pageOrder cannot be empty")
+        outFile.parentFile?.mkdirs()
+        val temp = File(outFile.parentFile, ".tmp_reorder_${System.currentTimeMillis()}_${outFile.name}")
+        PDDocument.load(sourceFile).use { source ->
+            val total = source.numberOfPages
+            if (total == 0) throw IllegalStateException("PDF has 0 pages")
+            for (p in pageOrder) {
+                if (p !in 1..total) {
+                    throw IllegalArgumentException("Page number $p out of bounds (1..$total).")
+                }
+            }
+            PDDocument().use { target ->
+                for (p in pageOrder) {
+                    target.addPage(source.getPage(p - 1))
+                }
+                target.save(temp)
+            }
+        }
+        if (outFile.exists()) outFile.delete()
+        if (!temp.renameTo(outFile)) {
+            temp.copyTo(outFile, overwrite = true)
+            temp.delete()
+        }
+        return pageOrder.size
+    }
+
+    fun addPageNumbers(
+        context: Context,
+        sourceFile: File,
+        outFile: File,
+        format: String = "Trang {page} / {total}",
+        position: String = "bottom_center",
+        startNumber: Int = 1,
+        fontSize: Float = 10f,
+    ): Int {
+        ensureInitialized(context)
+        outFile.parentFile?.mkdirs()
+        val temp = File(outFile.parentFile, ".tmp_pnum_${System.currentTimeMillis()}_${outFile.name}")
+        val cleanSize = fontSize.coerceIn(7f, 20f)
+        val normPos = position.trim().lowercase()
+        var totalPages = 0
+        PDDocument.load(sourceFile).use { doc ->
+            totalPages = doc.numberOfPages
+            if (totalPages == 0) throw IllegalStateException("PDF has 0 pages")
+            val (regularFont, _) = loadUnicodeFonts(context, doc)
+            val sanitize = buildEncodableSanitizer(regularFont)
+            for (i in 0 until totalPages) {
+                val page = doc.getPage(i)
+                val cropBox = page.cropBox ?: page.mediaBox ?: PDRectangle.A4
+                val rotation = ((page.rotation % 360) + 360) % 360
+                val pageW = if (rotation == 90 || rotation == 270) cropBox.height else cropBox.width
+                val pageH = if (rotation == 90 || rotation == 270) cropBox.width else cropBox.height
+
+                val label = format
+                    .replace("{page}", (startNumber + i).toString())
+                    .replace("{total}", (startNumber + totalPages - 1).toString())
+                val textW = measureTextWidth(regularFont, sanitize, label, cleanSize)
+                val marginX = 36f
+                val x = when {
+                    normPos.endsWith("left") -> marginX
+                    normPos.endsWith("right") -> (pageW - marginX - textW).coerceAtLeast(marginX)
+                    else -> ((pageW - textW) / 2f).coerceAtLeast(marginX)
+                }
+                val y = if (normPos.startsWith("top")) (pageH - 28f).coerceAtLeast(20f) else 22f
+
+                PDPageContentStream(doc, page, PDPageContentStream.AppendMode.APPEND, true, true).use { cs ->
+                    cs.saveGraphicsState()
+                    when (rotation) {
+                        90 -> cs.transform(Matrix(0f, 1f, -1f, 0f, cropBox.lowerLeftX + cropBox.width, cropBox.lowerLeftY))
+                        180 -> cs.transform(Matrix(-1f, 0f, 0f, -1f, cropBox.lowerLeftX + cropBox.width, cropBox.lowerLeftY + cropBox.height))
+                        270 -> cs.transform(Matrix(0f, -1f, 1f, 0f, cropBox.lowerLeftX, cropBox.lowerLeftY + cropBox.height))
+                        else -> if (cropBox.lowerLeftX != 0f || cropBox.lowerLeftY != 0f) {
+                            cs.transform(Matrix.getTranslateInstance(cropBox.lowerLeftX, cropBox.lowerLeftY))
+                        }
+                    }
+                    cs.setNonStrokingColor(90f / 255f, 102f / 255f, 122f / 255f)
+                    showTextSafe(cs, regularFont, sanitize, label, x, y, cleanSize)
+                    cs.restoreGraphicsState()
+                }
+            }
+            doc.save(temp)
+        }
+        if (outFile.exists()) outFile.delete()
+        if (!temp.renameTo(outFile)) {
+            temp.copyTo(outFile, overwrite = true)
+            temp.delete()
+        }
+        return totalPages
     }
 
     fun renderPreviewPages(file: File, maxPages: Int = 20, targetWidthPx: Int = 1080): List<Bitmap> {

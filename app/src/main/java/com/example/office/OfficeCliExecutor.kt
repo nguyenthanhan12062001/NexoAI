@@ -282,7 +282,7 @@ class OfficeCliExecutor(
 
     private fun cmdXlsx(workspaceId: String, workspaceDir: File, args: List<String>): CliResult {
         val sub = args.firstOrNull()?.lowercase()
-            ?: return CliResult(1, "", "Usage: office xlsx <sheets|read|set|create|create-book|add-sheet|set-range|append-rows|audit|format-a4> ...")
+            ?: return CliResult(1, "", "Usage: office xlsx <sheets|read|set|create|create-book|add-sheet|set-range|append-rows|pivot|audit|format-a4> ...")
         return when (sub) {
             "sheets" -> {
                 val file = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office xlsx sheets <file>"))
@@ -438,13 +438,43 @@ class OfficeCliExecutor(
                 }
                 CliResult(0, "Formatted $sheetCount sheet(s) in ${file.name} in-place for A4 print (${if (landscape) "landscape" else "portrait"}, fitToWidth=1).", touchedFiles = listOf(file))
             }
+            "pivot" -> {
+                if (args.size < 3) {
+                    return CliResult(1, "", "Usage: office xlsx pivot <src.csv|xlsx|json> <out.xlsx> --row <col> [--pivot <col>] --value <col> [--agg sum|avg|min|max|count] [--sheet 0] [--theme navy] [--chart bar|line|pie|none]")
+                }
+                val srcFile = requireExistingFile(workspaceDir, args[1])
+                val outFile = resolveSafe(workspaceDir, args[2])
+                val rowCol = flagString(args, "--row") ?: return CliResult(1, "", "Missing --row <column>")
+                val pivotCol = flagString(args, "--pivot")
+                val valCol = flagString(args, "--value") ?: "*"
+                val aggOp = flagString(args, "--agg") ?: "sum"
+                val srcSheet = flagString(args, "--sheet")
+                val theme = flagString(args, "--theme") ?: "navy"
+                val chartType = flagString(args, "--chart") ?: "bar"
+                val ds = com.example.data.DataProcessingEngine.loadDataset(srcFile, sheetSelector = srcSheet)
+                val audit = safeEdit(workspaceId, workspaceDir, outFile, "xlsx_pivot") { working ->
+                    XlsxProEngine.createPivotWorkbook(
+                        columns = ds.columns,
+                        rows = ds.rows,
+                        rowColumn = rowCol,
+                        pivotColumn = pivotCol,
+                        valueColumn = valCol,
+                        aggOp = aggOp,
+                        outFile = working,
+                        theme = theme,
+                        chartType = chartType,
+                    )
+                }
+                val issueMsg = if (audit.issues.isEmpty()) "All ${audit.totalFormulas} Pivot formula(s) audited & cached cleanly." else "Formula issues: ${audit.issues.joinToString("; ")}"
+                CliResult(0, "Created dynamic Pivot workbook ${outFile.name} from ${srcFile.name}. $issueMsg", touchedFiles = listOf(outFile))
+            }
             else -> CliResult(1, "", "Unknown xlsx subcommand: $sub")
         }
     }
 
     private fun cmdDocx(workspaceId: String, workspaceDir: File, args: List<String>): CliResult {
         val sub = args.firstOrNull()?.lowercase()
-            ?: return CliResult(1, "", "Usage: office docx <create|append|add-image|format-a4|mail-merge> ...")
+            ?: return CliResult(1, "", "Usage: office docx <create|append|add-image|format-a4|fill-template|mail-merge> ...")
         return when (sub) {
             "create" -> {
                 val outName = args.getOrNull(1) ?: return CliResult(1, "", "Usage: office docx create <out.docx> --md \"# Title...\" [--preset official|contract|report|modern|executive|emerald|minimal] [--landscape]")
@@ -524,13 +554,33 @@ class OfficeCliExecutor(
                     touchedFiles = created,
                 )
             }
+            "fill-template" -> {
+                if (args.size < 3) {
+                    return CliResult(1, "", "Usage: office docx fill-template <template.docx> <out.docx> --data '{\"Key\":\"Val\"}' [--data-file data.json]")
+                }
+                val template = requireExistingFile(workspaceDir, args[1])
+                val outFile = resolveSafe(workspaceDir, args[2])
+                val rawJson = flagString(args, "--data")
+                    ?: flagString(args, "--json")
+                    ?: flagString(args, "--data-file")?.let { requireExistingFile(workspaceDir, it).readText() }
+                    ?: return CliResult(1, "", "Missing --data '<json>' or --data-file <path>")
+                val obj = Json.parseToJsonElement(rawJson).jsonObject
+                val values = LinkedHashMap<String, String>(obj.size)
+                for ((k, v) in obj) {
+                    values[k] = (v as? JsonPrimitive)?.content ?: v.toString()
+                }
+                val hits = safeEdit(workspaceId, workspaceDir, outFile, "docx_fill_template") { working ->
+                    DocxProEngine.fillTemplate(template, working, values)
+                }
+                CliResult(0, "Filled template ${template.name} -> ${outFile.name} ($hits placeholder replacement(s)).", touchedFiles = listOf(outFile))
+            }
             else -> CliResult(1, "", "Unknown docx subcommand: $sub")
         }
     }
 
     private fun cmdPptx(workspaceId: String, workspaceDir: File, args: List<String>): CliResult {
         val sub = args.firstOrNull()?.lowercase()
-            ?: return CliResult(1, "", "Usage: office pptx <slides|create|add-image> ...")
+            ?: return CliResult(1, "", "Usage: office pptx <slides|create|add-image|add-slide|replace-slide|delete-slide|render-slides> ...")
         return when (sub) {
             "slides", "read" -> {
                 val file = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pptx slides <file>"))
@@ -565,13 +615,55 @@ class OfficeCliExecutor(
                 }
                 CliResult(0, "Inserted image ${imgFile.name} on slide $slideNum of ${deckFile.name}.", touchedFiles = listOf(deckFile))
             }
+            "add-slide", "replace-slide" -> {
+                val deckFile = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pptx $sub <deck.pptx> --md \"# Title\\n- Bullet\" [--at N | --slide N] [--theme navy] [--footer \"...\"]"))
+                val md = (flagString(args, "--md") ?: flagString(args, "--text")
+                    ?: return CliResult(1, "", "Missing --md slide content")).replace("\\n", "\n")
+                val replaceNum = if (sub == "replace-slide") {
+                    flagInt(args, "--slide") ?: args.getOrNull(2)?.toIntOrNull()
+                        ?: return CliResult(1, "", "Missing --slide N for replace-slide")
+                } else null
+                val insertAt = flagInt(args, "--at") ?: -1
+                val theme = flagString(args, "--theme")
+                val footer = flagString(args, "--footer") ?: "NexoAI"
+                val total = safeEdit(workspaceId, workspaceDir, deckFile, "pptx_$sub") { working ->
+                    PptxProEngine.addOrUpdateSlide(
+                        pptxFile = working,
+                        slideMarkdown = md,
+                        insertAt = insertAt,
+                        replaceSlideNumber = replaceNum,
+                        themeId = theme,
+                        footerLabel = footer,
+                        workspaceDir = workspaceDir,
+                    )
+                }
+                CliResult(0, "Updated ${deckFile.name} ($sub -> total $total slide(s)).", touchedFiles = listOf(deckFile))
+            }
+            "delete-slide" -> {
+                val deckFile = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pptx delete-slide <deck.pptx> <slideNum>"))
+                val slideNum = flagInt(args, "--slide") ?: args.getOrNull(2)?.toIntOrNull()
+                    ?: return CliResult(1, "", "Missing slide number")
+                val total = safeEdit(workspaceId, workspaceDir, deckFile, "pptx_delete_slide") { working ->
+                    PptxProEngine.deleteSlide(working, slideNum)
+                }
+                CliResult(0, "Deleted slide $slideNum from ${deckFile.name} ($total slide(s) remaining).", touchedFiles = listOf(deckFile))
+            }
+            "render-slides" -> {
+                val deckFile = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pptx render-slides <deck.pptx> [--prefix slide] [--width-px 1280] [--from 1] [--to 10]"))
+                val prefix = flagString(args, "--prefix") ?: deckFile.nameWithoutExtension
+                val widthPx = (flagInt(args, "--width-px") ?: 1280).coerceIn(640, 1920)
+                val from = flagInt(args, "--from") ?: 1
+                val to = flagInt(args, "--to") ?: Int.MAX_VALUE
+                val rendered = PptxProEngine.renderSlidesToPng(deckFile, workspaceDir, prefix, widthPx, from, to)
+                CliResult(0, "Rendered ${rendered.size} slide(s) to PNG: ${rendered.joinToString { it.name }}", touchedFiles = rendered)
+            }
             else -> CliResult(1, "", "Unknown pptx subcommand: $sub")
         }
     }
 
     private fun cmdPdf(workspaceId: String, workspaceDir: File, args: List<String>): CliResult {
         val sub = args.firstOrNull()?.lowercase()
-            ?: return CliResult(1, "", "Usage: office pdf <info|read|search|extract-blocks|translate-overlay|create|from-images|merge|split|format-a4|watermark|stamp-image|render-pages> ...")
+            ?: return CliResult(1, "", "Usage: office pdf <info|read|ocr|search|extract-blocks|translate-overlay|create|from-images|merge|split|rotate|delete-pages|reorder|page-numbers|format-a4|watermark|stamp-image|render-pages> ...")
         return when (sub) {
             "info" -> {
                 val file = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf info <file>"))
@@ -722,6 +814,54 @@ class OfficeCliExecutor(
                 val widthPx = (flagInt(args, "--width-px") ?: 1440).coerceIn(480, 2400)
                 val rendered = PdfEngine.renderPagesToFiles(srcFile, workspaceDir, from, to, prefix, widthPx)
                 CliResult(0, "Rendered ${rendered.size} PDF page(s) to PNG: ${rendered.joinToString { it.name }}", touchedFiles = rendered)
+            }
+            "rotate" -> {
+                val srcFile = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf rotate <src.pdf> [<out.pdf>] [--pages all|1,3-5] [--degrees 90|180|270]"))
+                val outCandidate = args.getOrNull(2)?.takeIf { !it.startsWith("--") }
+                val outFile = if (outCandidate != null) resolveSafe(workspaceDir, outCandidate) else srcFile
+                val pagesSpec = flagString(args, "--pages") ?: "all"
+                val deg = flagInt(args, "--degrees") ?: 90
+                val count = safeEdit(workspaceId, workspaceDir, outFile, "pdf_rotate") { working ->
+                    val inputPdf = if (outFile == srcFile) working else srcFile
+                    PdfEngine.rotatePages(context, inputPdf, working, pagesSpec, deg)
+                }
+                CliResult(0, "Rotated $count page(s) by $deg° -> ${outFile.name}.", touchedFiles = listOf(outFile))
+            }
+            "delete-pages" -> {
+                val srcFile = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf delete-pages <src.pdf> [<out.pdf>] --pages \"2,4-5\""))
+                val outCandidate = args.getOrNull(2)?.takeIf { !it.startsWith("--") }
+                val outFile = if (outCandidate != null) resolveSafe(workspaceDir, outCandidate) else srcFile
+                val pagesSpec = flagString(args, "--pages") ?: return CliResult(1, "", "Missing --pages for delete-pages")
+                val count = safeEdit(workspaceId, workspaceDir, outFile, "pdf_delete_pages") { working ->
+                    val inputPdf = if (outFile == srcFile) working else srcFile
+                    PdfEngine.deletePages(context, inputPdf, working, pagesSpec)
+                }
+                CliResult(0, "Deleted $count page(s) -> ${outFile.name}.", touchedFiles = listOf(outFile))
+            }
+            "reorder" -> {
+                val srcFile = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf reorder <src.pdf> [<out.pdf>] --order \"3,1,2\""))
+                val outCandidate = args.getOrNull(2)?.takeIf { !it.startsWith("--") }
+                val outFile = if (outCandidate != null) resolveSafe(workspaceDir, outCandidate) else srcFile
+                val orderRaw = flagString(args, "--order") ?: return CliResult(1, "", "Missing --order comma-separated 1-based page indices")
+                val order = orderRaw.split(',').mapNotNull { it.trim().toIntOrNull() }
+                val count = safeEdit(workspaceId, workspaceDir, outFile, "pdf_reorder") { working ->
+                    val inputPdf = if (outFile == srcFile) working else srcFile
+                    PdfEngine.reorderPages(context, inputPdf, working, order)
+                }
+                CliResult(0, "Reordered $count page(s) -> ${outFile.name}.", touchedFiles = listOf(outFile))
+            }
+            "page-numbers" -> {
+                val srcFile = requireExistingFile(workspaceDir, args.getOrNull(1) ?: return CliResult(1, "", "Usage: office pdf page-numbers <src.pdf> [<out.pdf>] [--format \"Trang {page} / {total}\"] [--position bottom_center|bottom_right|top_right] [--start 1]"))
+                val outCandidate = args.getOrNull(2)?.takeIf { !it.startsWith("--") }
+                val outFile = if (outCandidate != null) resolveSafe(workspaceDir, outCandidate) else srcFile
+                val fmt = flagString(args, "--format") ?: "Trang {page} / {total}"
+                val pos = flagString(args, "--position") ?: "bottom_center"
+                val startNum = flagInt(args, "--start") ?: 1
+                val count = safeEdit(workspaceId, workspaceDir, outFile, "pdf_page_numbers") { working ->
+                    val inputPdf = if (outFile == srcFile) working else srcFile
+                    PdfEngine.addPageNumbers(context, inputPdf, working, fmt, pos, startNum)
+                }
+                CliResult(0, "Added page numbers across $count page(s) -> ${outFile.name}.", touchedFiles = listOf(outFile))
             }
             else -> CliResult(1, "", "Unknown pdf subcommand: $sub")
         }
@@ -935,12 +1075,12 @@ class OfficeCliExecutor(
         NexoAI Office CLI (sandboxed to active workspace):
         - office ls | office info <file> | office search <file> <query> | office compare <fileA> <fileB>
         - office markdown <file> | office ocr <image_or_pdf> | office replace <file> <find> <replace>
-        - office xlsx sheets|read|set|create|create-book|add-sheet|set-range|append-rows|audit|format-a4
+        - office xlsx sheets|read|set|create|create-book|add-sheet|set-range|append-rows|pivot|audit|format-a4
         - office vba create <out.bas> --code "..." [--module ModuleName]
         - office docx create <out.docx> --md "..." [--preset official|contract|report|modern] (supports ![caption](img.png))
-        - office docx append|add-image|format-a4|mail-merge
-        - office pptx slides|create|add-image (supports ![caption](img.png) & slide image insertion)
-        - office pdf info|read|ocr|search|extract-blocks|translate-overlay|create|from-images|merge|split|format-a4|watermark|stamp-image|render-pages
+        - office docx append|add-image|format-a4|fill-template|mail-merge
+        - office pptx slides|create|add-image|add-slide|replace-slide|delete-slide|render-slides
+        - office pdf info|read|ocr|search|extract-blocks|translate-overlay|create|from-images|merge|split|rotate|delete-pages|reorder|page-numbers|format-a4|watermark|stamp-image|render-pages
         - office batch format-a4|info|audit|watermark|merge-pdf
     """.trimIndent()
 

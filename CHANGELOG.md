@@ -4,6 +4,9 @@
 
 ## Kênh Chính Thức (Stable)
 
+### v1.6.0 (versionCode: 16) — 2026-12-08
+- NexoAI v1.6.0: Nâng cấp toàn diện hệ sinh thái công cụ — PDF nâng cao (tìm kiếm, trích xuất khối, dịch overlay, xoay/xóa/sắp xếp/đánh số trang, tạo từ ảnh scan, xuất PNG), Word (điền biểu mẫu, trộn thư từ Excel, thay thế chữ qua XML run), PowerPoint (thêm/thay/xóa từng slide, xuất ảnh 16:9 PNG), Excel & Dữ liệu (bảng chéo Pivot + workbook Pivot công thức động SUMIFS/COUNTIFS tự kiểm toán), Tìm kiếm thông minh không dấu, Trí nhớ chỉ đọc cho Sub-Agent và Plugin HTTP CRUD đầy đủ (GET/POST/PUT/PATCH/DELETE) kèm nút Kiểm tra API trực tiếp.
+
 ### v1.5.1 (versionCode: 15) — 2026-12-08
 - NexoAI v1.5.1: Chuẩn hóa hệ thống File I/O & Sandbox toàn diện cho Office Engine (khắc phục phân giải đường dẫn, bảo mật sandbox tuyệt đối, thống nhất giữa Office CLI và Workbook Tool) cùng tính năng chọn thư mục/thư mục gốc Workspace tùy chỉnh qua Storage Access Framework.
 

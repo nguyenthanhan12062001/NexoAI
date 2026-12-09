@@ -31,6 +31,7 @@ import com.example.data.db.WorkflowRunEntity
 import com.example.data.db.WorkflowTaskEntity
 import com.example.data.db.WorkspaceEntity
 import com.example.tools.RegisteredTool
+import com.example.tools.SecretRedactor
 import com.example.llm.CatalogModel
 import com.example.llm.KiloCatalogService
 import com.example.office.DocxProEngine
@@ -61,7 +62,17 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
+import java.net.URLEncoder
+import java.util.Locale
 import java.util.UUID
 
 data class QueuedPrompt(
@@ -591,14 +602,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun importDirectoryTree(treeUri: Uri) {
         viewModelScope.launch {
-            val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
-            val imported = workspaceRepo.importDirectoryTree(ws.id, treeUri)
-            if (imported.isEmpty()) {
-                _statusToast.value = "Không tìm thấy file hợp lệ trong thư mục"
-                return@launch
+            try {
+                val ws = activeWorkspace.value ?: workspaceRepo.ensureDefaultWorkspace()
+                val imported = workspaceRepo.importDirectoryTree(ws.id, treeUri)
+                if (imported.isEmpty()) {
+                    _statusToast.value = "Không tìm thấy file hợp lệ trong thư mục"
+                    return@launch
+                }
+                launch(Dispatchers.IO) { runCatching { ragRepo.prewarmWorkspace(imported) } }
+                _statusToast.value = "Đã nhập ${imported.size} tệp từ thư mục workspace"
+            } catch (t: Throwable) {
+                _statusToast.value = t.message ?: "Không thể đọc thư mục đã chọn"
             }
-            launch(Dispatchers.IO) { runCatching { ragRepo.prewarmWorkspace(imported) } }
-            _statusToast.value = "Đã nhập ${imported.size} tệp từ thư mục workspace"
         }
     }
 
@@ -877,6 +892,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deletePlugin(id: String) {
         viewModelScope.launch { skillPluginRepo.deletePlugin(id) }
+    }
+
+    suspend fun testPlugin(
+        baseUrl: String,
+        method: String,
+        headersJson: String,
+        defaultParamsJson: String,
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val rawUrl = baseUrl.trim()
+        if (rawUrl.isBlank()) return@withContext false to "Error: URL is blank"
+
+        val jsonParser = Json { ignoreUnknownKeys = true }
+        val params = LinkedHashMap<String, String>()
+        runCatching {
+            jsonParser.parseToJsonElement(defaultParamsJson.ifBlank { "{}" }).jsonObject
+        }.getOrNull()?.forEach { (k, v) ->
+            params[k] = (v as? JsonPrimitive)?.content ?: v.toString()
+        }
+
+        val used = HashSet<String>()
+        val placeholderRegex = Regex("""\{\{([A-Za-z0-9_\-]+)\}\}""")
+        val resolvedUrl = placeholderRegex.replace(rawUrl) { m ->
+            val key = m.groupValues[1]
+            used.add(key)
+            URLEncoder.encode(params[key].orEmpty(), "UTF-8").replace("+", "%20")
+        }
+        val parsed = resolvedUrl.toHttpUrlOrNull()
+            ?: return@withContext false to "Error: Invalid URL ($resolvedUrl)"
+
+        val upperMethod = method.trim().uppercase(Locale.US).let {
+            if (it in setOf("GET", "POST", "PUT", "PATCH", "DELETE")) it else "GET"
+        }
+        val usesJsonBody = upperMethod in setOf("POST", "PUT", "PATCH")
+        val urlBuilder = parsed.newBuilder()
+        if (!usesJsonBody) {
+            for ((k, v) in params) {
+                if (k !in used && v.isNotBlank()) urlBuilder.addQueryParameter(k, v)
+            }
+        }
+        val reqBuilder = Request.Builder()
+            .url(urlBuilder.build())
+            .header("User-Agent", "NexoAI-Android-PluginTester/1.3")
+        runCatching {
+            jsonParser.parseToJsonElement(headersJson.ifBlank { "{}" }).jsonObject
+        }.getOrNull()?.forEach { (hk, hv) ->
+            val hVal = (hv as? JsonPrimitive)?.content ?: hv.toString()
+            if (hk.isNotBlank() && hVal.isNotBlank()) reqBuilder.header(hk, hVal)
+        }
+        if (usesJsonBody) {
+            val bodyJson = buildJsonObject {
+                for ((k, v) in params) {
+                    if (k !in used) put(k, JsonPrimitive(v))
+                }
+            }.toString()
+            reqBuilder.method(upperMethod, bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        } else if (upperMethod == "DELETE") {
+            reqBuilder.delete()
+        } else {
+            reqBuilder.get()
+        }
+
+        val startedMs = System.currentTimeMillis()
+        runCatching {
+            app.okHttpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                val elapsed = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+                val rawBody = resp.body?.string().orEmpty()
+                val snippet = SecretRedactor.redact(rawBody.take(2000))
+                    .ifBlank { "(empty response body)" }
+                resp.isSuccessful to "HTTP ${resp.code} (${elapsed}ms)\n$snippet"
+            }
+        }.getOrElse { err ->
+            false to "Error: ${SecretRedactor.redact(err.message ?: err::class.simpleName.orEmpty())}"
+        }
     }
 
     fun importSkillOrPluginFromUri(uri: Uri) {
